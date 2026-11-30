@@ -3978,7 +3978,8 @@ export default function App() {
       const filteredForProvision = orders.filter(o => o.estado === 'Despachado' || o.estado === 'Entregado');
       const headers = ["Flete ID", "Fecha Despacho", "Cliente", "Socio Transportador", "Destino", "Costo Flete", "Factura Provisión (FP)"];
       const rows = filteredForProvision.map(o => [
-        o.id, o.fechaSalida || '---', o.cliente, o.transportadora, o.ciudad, o.flete, o.provision || ''
+        o.id, o.fechaSalida || '---', o.cliente, o.transportadora, o.ciudad, o.flete,
+        /^SOP-PROV-/i.test(String(o.provision || '').trim()) ? '' : (o.provision || '')
       ]);
       const ws = XLSX.utils.aoa_to_sheet([headers, ...rows]);
       const wb = XLSX.utils.book_new();
@@ -6128,6 +6129,7 @@ export default function App() {
               orders={orders}
               carriers={carriers}
               onUpdateOrder={handleUpdateOrder}
+              onUpdateOrders={handleUpdateOrders}
               onBack={() => setActiveTab('inicio')}
               initialTab="auditoria"
             />
@@ -6138,6 +6140,7 @@ export default function App() {
               orders={orders}
               carriers={carriers}
               onUpdateOrder={handleUpdateOrder}
+              onUpdateOrders={handleUpdateOrders}
               onBack={() => setActiveTab('inicio')}
               initialTab="historial"
             />

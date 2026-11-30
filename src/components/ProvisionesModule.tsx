@@ -52,9 +52,21 @@ interface ProvisionesModuleProps {
   orders: Order[];
   carriers?: Carrier[];
   onUpdateOrder: (order: Order) => void;
+  onUpdateOrders?: (orders: Order[]) => void;
   onBack?: () => void;
   initialTab?: 'auditoria' | 'historial';
 }
+
+// SOP-PROV-* is an internal payment-support number, NEVER a carrier's Factura Provisión
+const isAutoProvisionSupportCode = (val?: string | null): boolean => {
+  return /^SOP-PROV-/i.test(String(val || '').trim());
+};
+
+const getRealProvisionInvoice = (val?: string | null): string => {
+  const trimmed = String(val || '').trim();
+  if (!trimmed || isAutoProvisionSupportCode(trimmed)) return '';
+  return trimmed;
+};
 
 // Safe currency formatter that never crashes on undefined, null or NaN
 function formatCurrency(val: any): string {
@@ -193,7 +205,7 @@ function numeroALetras(num: any): string {
   return (letras + " PESOS M/CTE").replace(/\s+/g, " ").trim();
 }
 
-export default function ProvisionesModule({ orders, carriers = [], onUpdateOrder, onBack, initialTab }: ProvisionesModuleProps) {
+export default function ProvisionesModule({ orders, carriers = [], onUpdateOrder, onUpdateOrders, onBack, initialTab }: ProvisionesModuleProps) {
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [searchTerm, setSearchTerm] = useState('');
   const [expandConsolidados, setExpandConsolidados] = useState(true);
@@ -514,9 +526,9 @@ export default function ProvisionesModule({ orders, carriers = [], onUpdateOrder
     
     // 1. Status Filter (TODOS, SIN_FP, CON_FP)
     if (selectedStatusFilter === 'SIN_FP') {
-      result = result.filter(o => !o.provision);
+      result = result.filter(o => !getRealProvisionInvoice(o.provision));
     } else if (selectedStatusFilter === 'CON_FP') {
-      result = result.filter(o => !!o.provision);
+      result = result.filter(o => !!getRealProvisionInvoice(o.provision));
     }
 
     // 2. Month and Fortnight Filter
@@ -643,7 +655,7 @@ export default function ProvisionesModule({ orders, carriers = [], onUpdateOrder
     filteredOrders.forEach(o => {
       const fl = Number(o.flete) || 0;
       totalMonto += fl;
-      if (o.provision && o.provision.trim() !== '') {
+      if (getRealProvisionInvoice(o.provision) !== '') {
         provisionedCount++;
         provisionedMonto += fl;
       } else {
@@ -669,6 +681,24 @@ export default function ProvisionesModule({ orders, carriers = [], onUpdateOrder
     };
   }, [filteredOrders, orders, selectedIds, otrosGastosMonto]);
 
+  const legacyAutoProvisionOrders = useMemo(() => {
+    return orders.filter(
+      o => (o.estado === 'Despachado' || o.estado === 'Entregado') && isAutoProvisionSupportCode(o.provision)
+    );
+  }, [orders]);
+
+  const handleClearLegacyAutoProvisions = () => {
+    if (legacyAutoProvisionOrders.length === 0) return;
+    const cleared = legacyAutoProvisionOrders.map(o => ({ ...o, provision: '' }));
+    if (onUpdateOrders) {
+      onUpdateOrders(cleared);
+    } else {
+      cleared.forEach(o => onUpdateOrder(o));
+    }
+    setSaveSuccessToast(`✅ Se limpiaron ${cleared.length} códigos SOP-PROV- automáticos. Ya puede ingresar la factura real de cada transportadora.`);
+    setTimeout(() => setSaveSuccessToast(null), 4000);
+  };
+
   const exportProvisionesToCSV = () => {
     const headers = ["Flete ID", "Fecha Despacho", "PV", "Factura Venta", "Cliente", "Socio Transportador", "Destino", "Costo Flete", "Factura Provisión (FP)", "Estado"];
     const rows: (string | number)[][] = filteredOrders.map(o => [
@@ -680,7 +710,7 @@ export default function ProvisionesModule({ orders, carriers = [], onUpdateOrder
       o.transportadora,
       o.ciudad,
       o.flete,
-      o.provision || '',
+      getRealProvisionInvoice(o.provision),
       o.estado
     ]);
 
@@ -719,19 +749,27 @@ export default function ProvisionesModule({ orders, carriers = [], onUpdateOrder
     );
   };
 
-  // Assign Bulk Factura Provisión
+  // Assign Bulk Factura Provisión (only real carrier invoice numbers entered by user)
   const handleAssignBulkProvision = () => {
-    if (!provisionInvoiceInput.trim() || selectedIds.length === 0) return;
+    const cleanedInvoice = provisionInvoiceInput.trim().toUpperCase();
+    if (!cleanedInvoice || selectedIds.length === 0) return;
+    if (isAutoProvisionSupportCode(cleanedInvoice)) {
+      setSaveSuccessToast('⚠️ SOP-PROV-... es un código interno de soporte. Ingrese la factura generada por la transportadora.');
+      setTimeout(() => setSaveSuccessToast(null), 4000);
+      return;
+    }
 
-    selectedIds.forEach(id => {
-      const existing = orders.find(o => o.id === id);
-      if (existing) {
-        onUpdateOrder({
-          ...existing,
-          provision: provisionInvoiceInput.trim()
-        });
+    const toUpdate = orders
+      .filter(o => selectedIds.includes(o.id))
+      .map(o => ({ ...o, provision: cleanedInvoice }));
+
+    if (toUpdate.length > 0) {
+      if (onUpdateOrders) {
+        onUpdateOrders(toUpdate);
+      } else {
+        toUpdate.forEach(o => onUpdateOrder(o));
       }
-    });
+    }
 
     setSelectedIds([]);
     setProvisionInvoiceInput('');
@@ -888,7 +926,7 @@ export default function ProvisionesModule({ orders, carriers = [], onUpdateOrder
         cliente: o.cliente || '',
         transportadora: o.transportadora || currentCarrier || '',
         flete: Number(o.flete) || 0,
-        facturaProvision: o.facturaProvision || '',
+        facturaProvision: getRealProvisionInvoice((o as any).facturaProvision || (o as any).provision),
         destino: o.destino || '',
         oc: o.oc || '',
         ciudad: o.ciudad || '',
@@ -906,18 +944,10 @@ export default function ProvisionesModule({ orders, carriers = [], onUpdateOrder
       console.error("Error saving local prov_saved_vouchers", e);
     }
 
-    // Link selected orders to this provision support number so they are marked as provisioned
-    currentOrders.forEach(o => {
-      const existing = orders.find(ord => ord.id === o.id);
-      if (existing && !existing.provision) {
-        onUpdateOrder({
-          ...existing,
-          provision: currentSoporte
-        });
-      }
-    });
+    // Do NOT auto-populate order.provision with internal SOP-PROV-* support codes;
+    // each carrier generates their own invoice number which must be entered manually.
 
-    setSaveSuccessToast(`✅ Provisión ${currentSoporte} guardada en el historial`);
+    setSaveSuccessToast(`✅ Soporte interno ${currentSoporte} guardado en el historial`);
     setTimeout(() => setSaveSuccessToast(null), 3500);
   };
 
@@ -1557,6 +1587,25 @@ export default function ProvisionesModule({ orders, carriers = [], onUpdateOrder
         </div>
       </div>
 
+      {/* Banner to clean legacy auto-generated SOP-PROV-* values stored in Factura Provisión */}
+      {legacyAutoProvisionOrders.length > 0 && (
+        <div className="bg-amber-950/30 border border-amber-500/40 rounded-lg p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3 print:hidden">
+          <div className="flex items-start sm:items-center gap-2.5 text-xs font-mono text-amber-200">
+            <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5 sm:mt-0" />
+            <span>
+              Se detectaron <strong className="text-white">{legacyAutoProvisionOrders.length}</strong> órdenes con código interno automático (<strong className="text-amber-300">SOP-PROV-...</strong>) en lugar de la factura de la transportadora.
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={handleClearLegacyAutoProvisions}
+            className="bg-amber-500 hover:bg-amber-400 text-slate-950 font-mono font-black text-[11px] px-3 py-1.5 rounded uppercase tracking-wider shrink-0 cursor-pointer transition-colors"
+          >
+            Limpiar SOP-PROV- automáticos
+          </button>
+        </div>
+      )}
+
       {/* Executive KPI Metrics Cards for current filtered period */}
       <div className="grid grid-cols-2 md:grid-cols-4 gap-3 print:hidden">
         {/* Total Fletes Card */}
@@ -1809,12 +1858,24 @@ export default function ProvisionesModule({ orders, carriers = [], onUpdateOrder
 
                       {/* Factura provisión */}
                       <td className="p-4">
-                        {order.provision ? (
-                          <span className="text-hud-green font-bold font-mono uppercase">{order.provision}</span>
+                        {getRealProvisionInvoice(order.provision) ? (
+                          <span className="text-hud-green font-bold font-mono uppercase">
+                            {getRealProvisionInvoice(order.provision)}
+                          </span>
                         ) : isZeroFlete ? (
                           <span className="text-slate-500 font-bold font-mono">N/A</span>
                         ) : (
-                          <span className="text-rose-500 font-bold font-mono uppercase">PENDIENTE</span>
+                          <div className="space-y-0.5">
+                            <span className="text-rose-500 font-bold font-mono uppercase block">PENDIENTE</span>
+                            {isAutoProvisionSupportCode(order.provision) && (
+                              <span
+                                className="text-[9px] text-amber-400/90 font-mono block"
+                                title={`Código interno ignorado (${order.provision}). Ingrese la factura real de la transportadora.`}
+                              >
+                                Req. factura transp.
+                              </span>
+                            )}
+                          </div>
                         )}
                       </td>
 
@@ -1835,7 +1896,10 @@ export default function ProvisionesModule({ orders, carriers = [], onUpdateOrder
                       <td className="p-4 text-center">
                         <button
                           onClick={() => {
-                            setEditingOrder(order);
+                            setEditingOrder({
+                              ...order,
+                              provision: getRealProvisionInvoice(order.provision)
+                            });
                             setIsEditModalOpen(true);
                           }}
                           className="bg-yellow-500/10 hover:bg-yellow-500/20 text-yellow-500 p-1.5 rounded transition-all cursor-pointer border border-yellow-500/20"
@@ -2321,7 +2385,16 @@ export default function ProvisionesModule({ orders, carriers = [], onUpdateOrder
               </button>
               <button 
                 onClick={() => {
-                  onUpdateOrder(editingOrder);
+                  const cleanedFp = String(editingOrder.provision || '').trim().toUpperCase();
+                  if (isAutoProvisionSupportCode(cleanedFp)) {
+                    setSaveSuccessToast('⚠️ SOP-PROV-... es un código interno de soporte. Ingrese la factura generada por la transportadora.');
+                    setTimeout(() => setSaveSuccessToast(null), 4000);
+                    return;
+                  }
+                  onUpdateOrder({
+                    ...editingOrder,
+                    provision: cleanedFp
+                  });
                   setIsEditModalOpen(false);
                   setEditingOrder(null);
                 }}
