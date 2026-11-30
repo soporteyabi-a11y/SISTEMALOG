@@ -12,13 +12,23 @@ import {
 import { 
   TrendingUp, Activity, ShieldAlert, Award, ArrowUpRight, 
   MapPin, Truck, Sparkles, Copy, RefreshCw, BarChart2, Share2,
-  Calendar, Users, ChevronDown, Check, RefreshCw as RotateCcw, HelpCircle, AlertTriangle
+  Calendar, Users, ChevronDown, Check, RefreshCw as RotateCcw, HelpCircle, AlertTriangle,
+  CalendarCheck, Scale
 } from 'lucide-react';
 import BookReportReader from './BookReportReader';
+import { subscribeToCloud } from '../firebaseService';
 
 interface AnalyticsModuleProps {
   orders: Order[];
   carriers: Carrier[];
+}
+
+interface StoredCitaRef {
+  id: number;
+  client: string;
+  desc: string;
+  date: string;
+  notes?: string;
 }
 
 export default function AnalyticsModule({ orders, carriers }: AnalyticsModuleProps) {
@@ -61,6 +71,47 @@ export default function AnalyticsModule({ orders, carriers }: AnalyticsModulePro
     }
     document.addEventListener('mousedown', handleClickOutside);
     return () => document.removeEventListener('mousedown', handleClickOutside);
+  }, []);
+
+  // Load agenda appointments (active + archived) so fechaCita can also resolve linked CitasModule records
+  const [agendaCitas, setAgendaCitas] = useState<StoredCitaRef[]>(() => {
+    const readList = (key: string): StoredCitaRef[] => {
+      try {
+        const raw = localStorage.getItem(key);
+        const parsed = raw ? JSON.parse(raw) : [];
+        return Array.isArray(parsed) ? parsed : [];
+      } catch {
+        return [];
+      }
+    };
+    return [...readList('logicoord_appointments'), ...readList('logicoord_archived')];
+  });
+
+  useEffect(() => {
+    const mergeUnique = (prev: StoredCitaRef[], incoming: any[]) => {
+      const map = new Map<string, StoredCitaRef>();
+      prev.forEach(item => {
+        if (item && item.id !== undefined) map.set(String(item.id), item);
+      });
+      incoming.forEach(item => {
+        if (item && item.id !== undefined && item.date) map.set(String(item.id), item);
+      });
+      return Array.from(map.values());
+    };
+    const unsubActive = subscribeToCloud('citas_state', 'appointments', (data) => {
+      if (Array.isArray(data) && data.length > 0) {
+        setAgendaCitas(prev => mergeUnique(prev, data));
+      }
+    });
+    const unsubArchived = subscribeToCloud('citas_state', 'archived', (data) => {
+      if (Array.isArray(data) && data.length > 0) {
+        setAgendaCitas(prev => mergeUnique(prev, data));
+      }
+    });
+    return () => {
+      unsubActive();
+      unsubArchived();
+    };
   }, []);
 
   // Reset Filters logic
@@ -273,6 +324,42 @@ export default function AnalyticsModule({ orders, carriers }: AnalyticsModulePro
       'Anulado': { count: 0, value: 0, weight: 0, boxes: 0 }
     };
 
+    const toUtcDay = (parts: { year: number; month: number; day: number } | null): number | null => {
+      if (!parts) return null;
+      return Math.floor(Date.UTC(parts.year, parts.month - 1, parts.day) / 86400000);
+    };
+
+    const resolveOrderCitaDate = (o: Order): string => {
+      if (o.fechaCita && parseDateParts(o.fechaCita)) return o.fechaCita;
+      if (o.horaCita && parseDateParts(o.horaCita)) return o.horaCita;
+      // Fallback: check Agenda appointments that reference PV, OC, or Factura of this order
+      if (agendaCitas.length > 0) {
+        const tokens = [o.pv, o.oc, o.factura]
+          .map(v => String(v || '').trim().toUpperCase())
+          .filter(v => v.length >= 3);
+        if (tokens.length > 0) {
+          const matched = agendaCitas.find(c => {
+            if (!c.date || !parseDateParts(c.date)) return false;
+            const text = `${c.desc || ''} ${c.notes || ''}`.toUpperCase();
+            return tokens.some(tok => text.includes(tok));
+          });
+          if (matched) return matched.date;
+        }
+      }
+      return '';
+    };
+
+    let otdEvaluated = 0;
+    let otdOnTime = 0;
+    let otdLate = 0;
+    let otdDelaySumDays = 0;
+    let deliveredMissingCita = 0;
+
+    let weightEvaluatedCount = 0;
+    let pesoSolicitadoTotal = 0;
+    let pesoEntregadoTotal = 0;
+    let pesoNovedadesCount = 0;
+
     filteredOrders.forEach(o => {
       // Gross subtotal is raw cumulative sell valuation
       if (o.estado !== 'Anulado') {
@@ -299,12 +386,51 @@ export default function AnalyticsModule({ orders, carriers }: AnalyticsModulePro
         if (diffVal > 0) {
           shortageValue += diffVal;
         }
+
+        // Efectividad de Carga: comparar peso solicitado (peso) vs entregado/facturado (pesoFact)
+        const requestedKg = Number(o.peso) || 0;
+        const rawFactKg = Number(o.pesoFact) || 0;
+        if (requestedKg > 0 && (rawFactKg > 0 || o.estado === 'Entregado')) {
+          const deliveredKg = rawFactKg > 0 ? rawFactKg : requestedKg;
+          weightEvaluatedCount += 1;
+          pesoSolicitadoTotal += requestedKg;
+          pesoEntregadoTotal += deliveredKg;
+          if (Math.abs(deliveredKg - requestedKg) >= 0.5) {
+            pesoNovedadesCount += 1;
+          }
+        }
       } else if (o.estado === 'Pendiente' || o.estado === 'En Cargue') {
         pendingValue += o.venta;
         pendingBoxes += o.cajas;
         pendingWeight += o.peso;
       }
+
+      // Cumplimiento de Entregas a Tiempo (fechaEntrega vs fechaCita)
+      if (o.estado !== 'Anulado') {
+        const entregaDay = toUtcDay(parseDateParts(o.fechaEntrega));
+        const citaStr = resolveOrderCitaDate(o);
+        const citaDay = toUtcDay(parseDateParts(citaStr));
+
+        if (entregaDay !== null && citaDay !== null) {
+          otdEvaluated += 1;
+          const diffDays = entregaDay - citaDay;
+          otdDelaySumDays += diffDays;
+          if (diffDays <= 0) {
+            otdOnTime += 1;
+          } else {
+            otdLate += 1;
+          }
+        } else if (entregaDay !== null || o.estado === 'Entregado') {
+          deliveredMissingCita += 1;
+        }
+      }
     });
+
+    const otdPct = otdEvaluated > 0 ? (otdOnTime / otdEvaluated) * 100 : null;
+    const otdAvgDelayDays = otdEvaluated > 0 ? otdDelaySumDays / otdEvaluated : 0;
+
+    const loadEffectivenessPct = pesoSolicitadoTotal > 0 ? (pesoEntregadoTotal / pesoSolicitadoTotal) * 100 : null;
+    const pesoDiferenciaKg = pesoEntregadoTotal - pesoSolicitadoTotal;
 
     const impactPct = totalSales > 0 ? (transportCost / totalSales) * 100 : 0;
     const shortagePct = subtotal > 0 ? (shortageValue / subtotal) * 100 : 0;
@@ -356,10 +482,22 @@ export default function AnalyticsModule({ orders, carriers }: AnalyticsModulePro
       pendingWeight,
       pendingBoxes,
       pendingValue,
+      otdEvaluated,
+      otdOnTime,
+      otdLate,
+      otdPct,
+      otdAvgDelayDays,
+      deliveredMissingCita,
+      weightEvaluatedCount,
+      pesoSolicitadoTotal,
+      pesoEntregadoTotal,
+      pesoDiferenciaKg,
+      pesoNovedadesCount,
+      loadEffectivenessPct,
       statusCounts,
       carriersBreakdown
     };
-  }, [filteredOrders]);
+  }, [filteredOrders, agendaCitas]);
 
   // --- REPORT 1: AREA EVOLUCION VENTAS VS FLETES ---
   const monthlyData = useMemo(() => {
@@ -1366,6 +1504,151 @@ export default function AnalyticsModule({ orders, carriers }: AnalyticsModulePro
           </div>
           <p className="text-[10px] font-mono text-slate-400">
             Ahorro Est. vs 10% meta: <strong className="text-hud-green">{fmt(stats.estimatedSavings)}</strong>
+          </p>
+        </div>
+
+        {/* KPI: Cumplimiento de Entregas a Tiempo (fechaEntrega vs fechaCita) */}
+        <div className="bg-hud-card border border-hud-border/70 rounded-lg p-4 space-y-2 md:col-span-2 bg-gradient-to-r from-emerald-950/15 to-transparent">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-[10.5px] text-slate-300 font-mono tracking-widest uppercase flex items-center gap-1.5 font-bold">
+              <CalendarCheck className="w-3.5 h-3.5 text-emerald-400" />
+              CUMPLIMIENTO DE ENTREGAS A TIEMPO (OTD)
+            </span>
+            <span className="text-[10px] font-mono text-slate-400">
+              fechaEntrega vs fechaCita
+            </span>
+          </div>
+
+          <div className="flex items-baseline justify-between gap-3">
+            <div className={`text-2xl font-mono font-extrabold ${
+              stats.otdPct === null
+                ? 'text-slate-400'
+                : stats.otdPct >= 90
+                ? 'text-emerald-400'
+                : stats.otdPct >= 75
+                ? 'text-amber-400'
+                : 'text-rose-400'
+            }`}>
+              {stats.otdPct !== null ? `${stats.otdPct.toFixed(1)}%` : 'Sin citas'}
+            </div>
+            <div className="text-[10.5px] font-mono text-slate-300 text-right">
+              {stats.otdEvaluated > 0 ? (
+                <>
+                  <strong className="text-emerald-400">{stats.otdOnTime}</strong> a tiempo ·{' '}
+                  <strong className={stats.otdLate > 0 ? 'text-rose-400' : 'text-slate-400'}>{stats.otdLate}</strong> con retraso
+                  <span className="text-slate-500"> ({stats.otdEvaluated} eval.)</span>
+                </>
+              ) : (
+                <span className="text-slate-400">
+                  {stats.deliveredMissingCita} entregas sin fechaCita asignada
+                </span>
+              )}
+            </div>
+          </div>
+
+          <div className="w-full h-1.5 bg-slate-900 rounded-full overflow-hidden">
+            <div
+              className={`h-full transition-all duration-500 ${
+                stats.otdPct === null
+                  ? 'bg-slate-700'
+                  : stats.otdPct >= 90
+                  ? 'bg-emerald-400'
+                  : stats.otdPct >= 75
+                  ? 'bg-amber-400'
+                  : 'bg-rose-500'
+              }`}
+              style={{ width: `${stats.otdPct !== null ? Math.min(100, Math.max(0, stats.otdPct)) : 0}%` }}
+            />
+          </div>
+
+          <p className="text-[10px] font-mono text-slate-400 flex flex-wrap items-center justify-between gap-2">
+            {stats.otdEvaluated > 0 ? (
+              <>
+                <span>
+                  Desvío promedio:{' '}
+                  <strong className={stats.otdAvgDelayDays <= 0 ? 'text-emerald-400' : 'text-amber-400'}>
+                    {stats.otdAvgDelayDays > 0 ? `+${stats.otdAvgDelayDays.toFixed(1)}` : stats.otdAvgDelayDays.toFixed(1)} días
+                  </strong>
+                </span>
+                {stats.deliveredMissingCita > 0 && (
+                  <span className="text-slate-500">+{stats.deliveredMissingCita} sin fechaCita</span>
+                )}
+              </>
+            ) : (
+              <span>Asigna Fecha Cita en la orden o vincula el PV en Agenda para medir OTD.</span>
+            )}
+          </p>
+        </div>
+
+        {/* KPI: Efectividad de Carga (Peso Solicitado vs Entregado) */}
+        <div className="bg-hud-card border border-hud-border/70 rounded-lg p-4 space-y-2 md:col-span-2 bg-gradient-to-r from-cyan-950/15 to-transparent">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-[10.5px] text-slate-300 font-mono tracking-widest uppercase flex items-center gap-1.5 font-bold">
+              <Scale className="w-3.5 h-3.5 text-cyan-400" />
+              EFECTIVIDAD DE CARGA (PESO)
+            </span>
+            <span className="text-[10px] font-mono text-slate-400">
+              Solicitado vs Entregado
+            </span>
+          </div>
+
+          <div className="flex items-baseline justify-between gap-3">
+            <div className={`text-2xl font-mono font-extrabold ${
+              stats.loadEffectivenessPct === null
+                ? 'text-slate-400'
+                : stats.loadEffectivenessPct >= 98
+                ? 'text-emerald-400'
+                : stats.loadEffectivenessPct >= 90
+                ? 'text-cyan-400'
+                : 'text-rose-400'
+            }`}>
+              {stats.loadEffectivenessPct !== null ? `${stats.loadEffectivenessPct.toFixed(1)}%` : 'N/A'}
+            </div>
+            <div className="text-[10.5px] font-mono text-slate-300 text-right">
+              {stats.weightEvaluatedCount > 0 ? (
+                <>
+                  Diferencia:{' '}
+                  <strong className={
+                    Math.abs(stats.pesoDiferenciaKg) < 0.5
+                      ? 'text-emerald-400'
+                      : stats.pesoDiferenciaKg < 0
+                      ? 'text-amber-400'
+                      : 'text-cyan-400'
+                  }>
+                    {stats.pesoDiferenciaKg > 0 ? '+' : ''}
+                    {stats.pesoDiferenciaKg.toLocaleString('es-CO', { maximumFractionDigits: 1 })} kg
+                  </strong>
+                  <span className="text-slate-500"> ({stats.weightEvaluatedCount} órd.)</span>
+                </>
+              ) : (
+                <span className="text-slate-400">Sin órdenes operativas evaluadas</span>
+              )}
+            </div>
+          </div>
+
+          <div className="w-full h-1.5 bg-slate-900 rounded-full overflow-hidden">
+            <div
+              className={`h-full transition-all duration-500 ${
+                stats.loadEffectivenessPct === null
+                  ? 'bg-slate-700'
+                  : stats.loadEffectivenessPct >= 98
+                  ? 'bg-emerald-400'
+                  : stats.loadEffectivenessPct >= 90
+                  ? 'bg-cyan-400'
+                  : 'bg-rose-500'
+              }`}
+              style={{ width: `${stats.loadEffectivenessPct !== null ? Math.min(100, Math.max(0, stats.loadEffectivenessPct)) : 0}%` }}
+            />
+          </div>
+
+          <p className="text-[10px] font-mono text-slate-400 flex flex-wrap items-center justify-between gap-2">
+            <span>
+              Solicitado: <strong className="text-slate-200">{stats.pesoSolicitadoTotal.toLocaleString('es-CO', { maximumFractionDigits: 1 })} kg</strong> · Entregado:{' '}
+              <strong className="text-cyan-300">{stats.pesoEntregadoTotal.toLocaleString('es-CO', { maximumFractionDigits: 1 })} kg</strong>
+            </span>
+            <span className={stats.pesoNovedadesCount > 0 ? 'text-amber-400' : 'text-emerald-400'}>
+              {stats.pesoNovedadesCount > 0 ? `${stats.pesoNovedadesCount} con ajuste de peso` : '100% sin merma'}
+            </span>
           </p>
         </div>
 

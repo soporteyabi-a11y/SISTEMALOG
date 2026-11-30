@@ -109,6 +109,7 @@ const compressOrderForCloud = (o: Order) => {
   if (o.fechaSalida) compressed.fs = o.fechaSalida;
   if (o.fechaEntrega) compressed.fe = o.fechaEntrega;
   if (o.fechaFactura) compressed.ff = o.fechaFactura;
+  if (o.fechaCita) compressed.fc = o.fechaCita;
   if (o.horaCita) compressed.hc = o.horaCita;
   if (o.cliente) compressed.cl = o.cliente;
   if (o.ciudad) compressed.ci = o.ciudad;
@@ -197,6 +198,7 @@ const decompressOrderFromCloud = (c: any): Order => {
       fechaSalida: c.fechaSalida || "",
       fechaEntrega: c.fechaEntrega || "",
       fechaFactura: c.fechaFactura || "",
+      fechaCita: c.fechaCita || "",
       horaCita: c.horaCita || "",
       cliente: c.cliente || "",
       ciudad: c.ciudad || "",
@@ -237,6 +239,7 @@ const decompressOrderFromCloud = (c: any): Order => {
     fechaSalida: c.fs || "",
     fechaEntrega: c.fe || "",
     fechaFactura: c.ff || "",
+    fechaCita: c.fc || "",
     horaCita: c.hc || "",
     cliente: c.cl || "",
     ciudad: c.ci || "",
@@ -2915,6 +2918,7 @@ export default function App() {
           fechaSalida: order.fechaSalida || '',
           fechaEntrega: order.fechaEntrega || '',
           fechaFactura: order.fechaFactura || '',
+          fechaCita: order.fechaCita || '',
         });
 
         // Determine default active step based on order status or current user role
@@ -2953,6 +2957,7 @@ export default function App() {
         fechaSalida: "",
         fechaEntrega: "",
         fechaFactura: "",
+        fechaCita: "",
         horaCita: "",
         cliente: customers[0]?.nombre || "",
         ciudad: customers[0]?.ciudad || "",
@@ -3707,6 +3712,20 @@ export default function App() {
   const totalPendientesPages = useMemo(() => {
     return Math.ceil(filteredPendientes.length / 12) || 1;
   }, [filteredPendientes]);
+
+  const pendientesSelectionStats = useMemo(() => {
+    const selectedSet = new Set(selectedPendienteIds);
+    const selectedOrders = pendientesList.filter(o => selectedSet.has(o.id));
+    const totalCajas = selectedOrders.reduce((sum, o) => sum + (Number(o.cajas) || 0), 0);
+    const totalPeso = selectedOrders.reduce((sum, o) => sum + (Number(o.peso) || 0), 0);
+    const totalValor = selectedOrders.reduce((sum, o) => sum + (Number(o.venta) || 0), 0);
+    return {
+      count: selectedOrders.length,
+      totalCajas,
+      totalPeso,
+      totalValor
+    };
+  }, [pendientesList, selectedPendienteIds]);
 
   const paginatedCarriers = useMemo(() => {
     const startIndex = (carrierPage - 1) * 12;
@@ -5335,6 +5354,112 @@ export default function App() {
                 </div>
               </div>
 
+              {/* Tarjeta de Resumen de Selección para Despacho Consolidado */}
+              <div
+                className={`rounded-xl border p-4 transition-all ${
+                  pendientesSelectionStats.count > 0
+                    ? 'bg-gradient-to-r from-[#071622] via-hud-card to-[#071a18] border-[#00ffa3]/60 shadow-lg shadow-[#00ffa3]/5'
+                    : 'bg-hud-card border-hud-border/50'
+                }`}
+              >
+                <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3 mb-3 pb-2.5 border-b border-slate-800/80">
+                  <div className="flex items-center gap-2.5">
+                    <div
+                      className={`w-8 h-8 rounded-lg border flex items-center justify-center ${
+                        pendientesSelectionStats.count > 0
+                          ? 'bg-[#00ffa3]/15 border-[#00ffa3]/50 text-[#00ffa3]'
+                          : 'bg-slate-900 border-slate-700 text-slate-400'
+                      }`}
+                    >
+                      <ClipboardCheck className="w-4 h-4" />
+                    </div>
+                    <div>
+                      <h3 className="text-xs font-mono font-black uppercase tracking-wider text-white">
+                        Resumen de Selección para Despacho Consolidado
+                      </h3>
+                      <p className="text-[10.5px] font-mono text-slate-400">
+                        {pendientesSelectionStats.count > 0
+                          ? 'Totales acumulados de los pedidos marcados para cubicación y asignación de vehículo'
+                          : 'Marca las casillas de los pedidos en la tabla para calcular cajas, peso bruto y valor antes de consolidar'}
+                      </p>
+                    </div>
+                  </div>
+
+                  {pendientesSelectionStats.count > 0 && (
+                    <div className="flex flex-wrap items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => handleOpenConsolidatedModal()}
+                        className="bg-[#00ffa3] hover:bg-[#00ffa3]/90 text-slate-950 font-mono font-black px-3.5 py-1.5 rounded-lg text-[10.5px] uppercase tracking-wider flex items-center gap-1.5 cursor-pointer shadow-md transition-all"
+                      >
+                        <Truck className="w-3.5 h-3.5" /> Generar Manifiesto Consolidado
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setSelectedPendienteIds([])}
+                        className="bg-slate-950 hover:bg-slate-900 border border-slate-700 text-slate-300 font-mono font-bold px-2.5 py-1.5 rounded-lg text-[10.5px] cursor-pointer transition-colors"
+                      >
+                        Limpiar
+                      </button>
+                    </div>
+                  )}
+                </div>
+
+                <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 font-mono">
+                  <div className="bg-slate-950/75 border border-slate-800/90 rounded-lg p-3">
+                    <span className="text-[10px] text-slate-400 uppercase font-bold tracking-wider block">
+                      Pedidos Seleccionados
+                    </span>
+                    <div className="flex items-baseline justify-between mt-1">
+                      <strong className={`text-xl font-black ${pendientesSelectionStats.count > 0 ? 'text-[#00ffa3]' : 'text-slate-300'}`}>
+                        {pendientesSelectionStats.count}
+                      </strong>
+                      <span className="text-[10px] text-slate-500">
+                        de {filteredPendientes.length} en cola
+                      </span>
+                    </div>
+                  </div>
+
+                  <div className="bg-slate-950/75 border border-slate-800/90 rounded-lg p-3">
+                    <span className="text-[10px] text-slate-400 uppercase font-bold tracking-wider block">
+                      Suma Total de Cajas
+                    </span>
+                    <div className="flex items-baseline justify-between mt-1">
+                      <strong className={`text-xl font-black ${pendientesSelectionStats.totalCajas > 0 ? 'text-white' : 'text-slate-400'}`}>
+                        {pendientesSelectionStats.totalCajas.toLocaleString('es-CO')}
+                      </strong>
+                      <span className="text-[10px] text-sky-400 font-bold uppercase">cj</span>
+                    </div>
+                  </div>
+
+                  <div className="bg-slate-950/75 border border-slate-800/90 rounded-lg p-3">
+                    <span className="text-[10px] text-slate-400 uppercase font-bold tracking-wider block">
+                      Peso Bruto Estimado
+                    </span>
+                    <div className="flex items-baseline justify-between mt-1">
+                      <strong className={`text-xl font-black ${pendientesSelectionStats.totalPeso > 0 ? 'text-amber-400' : 'text-slate-400'}`}>
+                        {pendientesSelectionStats.totalPeso.toLocaleString('es-CO', { minimumFractionDigits: 0, maximumFractionDigits: 2 })}
+                      </strong>
+                      <span className="text-[10px] text-amber-400/90 font-bold">
+                        kg{pendientesSelectionStats.totalPeso >= 1000 ? ` (${(pendientesSelectionStats.totalPeso / 1000).toFixed(2)} t)` : ''}
+                      </span>
+                    </div>
+                  </div>
+
+                  <div className="bg-slate-950/75 border border-slate-800/90 rounded-lg p-3">
+                    <span className="text-[10px] text-slate-400 uppercase font-bold tracking-wider block">
+                      Valor Comercial Total
+                    </span>
+                    <div className="flex items-baseline justify-between mt-1 gap-1">
+                      <strong className={`text-lg sm:text-xl font-black truncate ${pendientesSelectionStats.totalValor > 0 ? 'text-[#00ffa3]' : 'text-slate-400'}`}>
+                        $ {pendientesSelectionStats.totalValor.toLocaleString('es-CO')}
+                      </strong>
+                      <span className="text-[10px] text-emerald-400/80 font-bold shrink-0">COP</span>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
               {/* Top-Left Pagination & Export Controls */}
               <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 p-3 bg-hud-card border border-hud-border/30 rounded-lg text-xs font-mono">
                 <div className="flex flex-wrap items-center gap-4">
@@ -6683,6 +6808,16 @@ export default function App() {
                   </div>
 
                   <div className="space-y-1">
+                    <label className="text-[10px] text-slate-400 uppercase block">Fecha Cita (Opcional)</label>
+                    <input 
+                      type="date" 
+                      value={editingOrder.fechaCita || ''}
+                      onChange={e => setEditingOrder({ ...editingOrder, fechaCita: e.target.value })}
+                      className="bg-slate-950 border border-slate-800 text-white rounded p-2.5 w-full outline-none text-xs focus:border-hud-accent"
+                    />
+                  </div>
+
+                  <div className="space-y-1">
                     <label className="text-[10px] text-slate-400 uppercase block">Hora Cita (Opcional)</label>
                     <input 
                       type="text" 
@@ -7084,7 +7219,19 @@ export default function App() {
                       })()}
                     </div>
 
-                    {/* Hora Entrega Cita (OPCIONAL) */}
+                    {/* Fecha y Hora Entrega Cita (OPCIONAL) */}
+                    <div className="space-y-1">
+                      <label className="text-[10px] text-slate-400 uppercase block">
+                        Fecha Cita Programada <span className="text-slate-500 font-normal">(Opcional)</span>
+                      </label>
+                      <input 
+                        type="date" 
+                        value={editingOrder.fechaCita || ''}
+                        onChange={e => setEditingOrder({ ...editingOrder, fechaCita: e.target.value })}
+                        className="bg-slate-950 border border-slate-850 text-slate-200 rounded p-2.5 w-full outline-none text-xs focus:border-hud-accent"
+                      />
+                    </div>
+
                     <div className="space-y-1">
                       <label className="text-[10px] text-slate-400 uppercase block">
                         Hora Entrega / Cita <span className="text-slate-500 font-normal">(Opcional)</span>
@@ -7259,6 +7406,17 @@ export default function App() {
                         className="bg-slate-950 border border-rose-500/40 text-rose-300 font-bold rounded p-2.5 w-full outline-none focus:border-rose-400 font-mono"
                       />
                     )}
+                  </div>
+
+                  {/* Fecha Cita Programada */}
+                  <div className="space-y-1">
+                    <label className="text-[10px] text-cyan-300 font-bold uppercase block">Fecha Cita Programada</label>
+                    <input 
+                      type="date" 
+                      value={editingOrder.fechaCita || ''}
+                      onChange={e => setEditingOrder({ ...editingOrder, fechaCita: e.target.value })}
+                      className="bg-slate-950 border border-slate-800 text-white rounded p-2.5 w-full outline-none focus:border-hud-accent text-xs"
+                    />
                   </div>
 
                   {/* Fecha Entrega Real */}

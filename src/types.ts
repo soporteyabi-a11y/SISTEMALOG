@@ -11,6 +11,7 @@ export interface Order {
   fechaSalida: string;
   fechaEntrega: string;
   fechaFactura: string;
+  fechaCita?: string;
   horaCita: string;
   cliente: string;
   ciudad: string;
