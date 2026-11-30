@@ -55,6 +55,9 @@ export const matchOrderSearch = (o: Order, rawTerm: string): boolean => {
     o.fechaFactura,
     o.direccion,
     o.estado,
+    o.manifiesto,
+    o.despachadoPor,
+    Array.isArray(o.consolidadoFacturas) ? o.consolidadoFacturas.join(' ') : '',
     oAny.flete,
     oAny.guias,
     oAny.guia,
@@ -72,7 +75,9 @@ export const matchOrderSearch = (o: Order, rawTerm: string): boolean => {
     `factura ${o.factura}`, `factura:${o.factura}`, `fact ${o.factura}`,
     `oc ${o.oc}`, `oc:${o.oc}`,
     `sol ${o.id}`, `solicitud ${o.id}`,
-    `provision ${o.provision}`, `fp ${o.provision}`
+    `provision ${o.provision}`, `fp ${o.provision}`,
+    `manifiesto ${o.manifiesto || ''}`, `manifiesto:${o.manifiesto || ''}`, `man ${o.manifiesto || ''}`,
+    `despachado ${o.despachadoPor || ''}`, `despacho ${o.despachadoPor || ''}`
   ].join(' ');
 
   const fullNormalizedText = normalizeText(fields.filter(val => val !== undefined && val !== null && val !== '').join(' ') + ' ' + prefixTags);
@@ -148,6 +153,19 @@ export const getOrderSearchScore = (o: Order, rawTerm: string): number => {
     score += 8000;
   } else if (factNorm.startsWith(term)) {
     score += 4000;
+  } else if (Array.isArray(o.consolidadoFacturas) && o.consolidadoFacturas.some(f => {
+    const fn = normalizeText(f);
+    return fn === term || (cleanTerm.length > 0 && fn.replace(/[\s\-_/.]/g, '') === cleanTerm);
+  })) {
+    score += 3500;
+  }
+
+  const manNorm = normalizeText(o.manifiesto);
+  const manClean = manNorm.replace(/[\s\-_/.]/g, '');
+  if (manNorm && (manNorm === term || (cleanTerm.length > 0 && manClean === cleanTerm))) {
+    score += 7500;
+  } else if (manNorm && manNorm.startsWith(term)) {
+    score += 3500;
   }
 
   const idNorm = normalizeText(o.id);
@@ -394,3 +412,117 @@ export const findExistingOrderByPv = (
     return Boolean(targetClean && oClean && oClean === targetClean);
   });
 };
+
+export interface ConsolidatedGroupSummary {
+  key: string;
+  manifiesto: string;
+  transportadora: string;
+  placa: string;
+  conductor: string;
+  celular: string;
+  despachadoPor: string;
+  fechaSalida: string;
+  orders: Order[];
+  facturas: string[];
+  totalFacturado: number;
+  totalFlete: number;
+  totalCajas: number;
+  totalPeso: number;
+}
+
+/**
+ * Builds consolidated trip groups from an orders catalog (grouped by non-empty `manifiesto`).
+ */
+export const buildConsolidatedManifestMap = (allOrders: Order[]): Map<string, Order[]> => {
+  const map = new Map<string, Order[]>();
+  for (const o of allOrders) {
+    if (!o || o.estado === 'Anulado') continue;
+    const rawMan = String(o.manifiesto || '').trim().toUpperCase();
+    if (!rawMan) continue;
+    const list = map.get(rawMan) || [];
+    list.push(o);
+    map.set(rawMan, list);
+  }
+  return map;
+};
+
+/**
+ * Given a directly-matched subset of orders, expands it to include ALL sibling invoices/orders
+ * sharing the same consolidated `manifiesto` (when 2+ orders share that manifest).
+ */
+export const expandConsolidatedOrders = (
+  matchedOrders: Order[],
+  allOrders: Order[]
+): {
+  expanded: Order[];
+  groups: ConsolidatedGroupSummary[];
+  directMatchIds: Set<string>;
+} => {
+  const directMatchIds = new Set<string>(matchedOrders.map(o => o.id));
+  const manifestMap = buildConsolidatedManifestMap(allOrders);
+
+  const expanded: Order[] = [];
+  const addedIds = new Set<string>();
+  const includedManifests = new Set<string>();
+
+  for (const match of matchedOrders) {
+    if (!addedIds.has(match.id)) {
+      expanded.push(match);
+      addedIds.add(match.id);
+    }
+
+    const rawMan = String(match.manifiesto || '').trim().toUpperCase();
+    if (rawMan && manifestMap.has(rawMan)) {
+      const groupOrders = manifestMap.get(rawMan)!;
+      if (groupOrders.length >= 2) {
+        includedManifests.add(rawMan);
+        const sortedSiblings = [...groupOrders].sort(compareOrdersByPvDesc);
+        for (const sib of sortedSiblings) {
+          if (!addedIds.has(sib.id)) {
+            expanded.push(sib);
+            addedIds.add(sib.id);
+          }
+        }
+      }
+    }
+  }
+
+  const groups: ConsolidatedGroupSummary[] = [];
+  includedManifests.forEach(manKey => {
+    const groupOrders = [...(manifestMap.get(manKey) || [])].sort(compareOrdersByPvDesc);
+    if (groupOrders.length < 2) return;
+    const first = groupOrders[0];
+    const facturasSet = new Set<string>();
+    groupOrders.forEach(o => {
+      if (o.factura && o.factura.trim()) facturasSet.add(o.factura.trim().toUpperCase());
+      if (Array.isArray(o.consolidadoFacturas)) {
+        o.consolidadoFacturas.forEach(f => {
+          if (f && f.trim()) facturasSet.add(f.trim().toUpperCase());
+        });
+      }
+    });
+
+    const despachador = groupOrders.find(o => o.despachadoPor && o.despachadoPor.trim())?.despachadoPor?.trim() || '';
+    const transportadora = groupOrders.find(o => o.transportadora && o.transportadora.trim())?.transportadora?.trim() || 'NO ASIGNADA';
+
+    groups.push({
+      key: manKey,
+      manifiesto: first.manifiesto || manKey,
+      transportadora,
+      placa: groupOrders.find(o => o.placa)?.placa || 'N/A',
+      conductor: groupOrders.find(o => o.conductor)?.conductor || 'N/A',
+      celular: groupOrders.find(o => o.celular)?.celular || '',
+      despachadoPor: despachador,
+      fechaSalida: groupOrders.find(o => o.fechaSalida)?.fechaSalida || first.fechaFactura || '',
+      orders: groupOrders,
+      facturas: Array.from(facturasSet),
+      totalFacturado: groupOrders.reduce((s, o) => s + (Number(o.facturado || o.venta) || 0), 0),
+      totalFlete: groupOrders.reduce((s, o) => s + (Number(o.flete) || 0), 0),
+      totalCajas: groupOrders.reduce((s, o) => s + (Number(o.cajasFact || o.cajas) || 0), 0),
+      totalPeso: groupOrders.reduce((s, o) => s + (Number(o.pesoFact || o.peso) || 0), 0)
+    });
+  });
+
+  return { expanded, groups, directMatchIds };
+};
+

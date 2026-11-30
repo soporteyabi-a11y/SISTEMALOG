@@ -35,6 +35,8 @@ export interface Order {
   direccion?: string;
   tipoPedido?: 'CLIENTE' | 'EMPLEADO';
   manifiesto?: string;
+  despachadoPor?: string;
+  consolidadoFacturas?: string[];
   creadoPor?: string;
   creadoEn?: string;
   modificadoPor?: string;

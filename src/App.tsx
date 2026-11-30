@@ -9,7 +9,7 @@ import {
   Map, Users, DollarSign, Bell, Activity, Play, Plus, Search, 
   Download, FileSpreadsheet, Lock, RefreshCw, LogOut, Trash2, CheckCircle2, ChevronDown, ListPlus, Send,
   ChevronLeft, ChevronRight, Upload, AlertTriangle, Sliders, Calendar, ShoppingBag, Printer,
-  LayoutGrid, List, Database, ArrowLeft, ClipboardCheck
+  LayoutGrid, List, Database, ArrowLeft, ClipboardCheck, Link2
 } from 'lucide-react';
 
 import { Order, Carrier, Customer, Novedad, Reminder, AppUser } from './types';
@@ -22,7 +22,10 @@ import {
   compareOrdersByPvAsc,
   compareOrdersByPvDesc,
   getNextConsecutivePv,
-  findExistingOrderByPv
+  findExistingOrderByPv,
+  expandConsolidatedOrders,
+  buildConsolidatedManifestMap,
+  ConsolidatedGroupSummary
 } from './utils/searchHelper';
 import { SEED_CARRIERS, SEED_CUSTOMERS, SEED_ORDERS, SEED_NOVEDADES, SEED_REMINDERS } from './data/seed';
 import * as XLSX from 'xlsx';
@@ -129,6 +132,8 @@ const compressOrderForCloud = (o: Order) => {
   if (o.direccion) compressed.di = o.direccion;
   if (o.tipoPedido) compressed.tp = o.tipoPedido;
   if (o.manifiesto) compressed.mf = o.manifiesto;
+  if (o.despachadoPor) compressed.dp = o.despachadoPor;
+  if (Array.isArray(o.consolidadoFacturas) && o.consolidadoFacturas.length > 0) compressed.cfac = o.consolidadoFacturas;
   if (o.isSplit) compressed.sp = o.isSplit;
   if (o.creadoPor) compressed.cp = o.creadoPor;
   if (o.creadoEn) compressed.cen = o.creadoEn;
@@ -215,6 +220,8 @@ const decompressOrderFromCloud = (c: any): Order => {
       ...(c.direccion ? { direccion: c.direccion } : {}),
       ...(c.tipoPedido ? { tipoPedido: c.tipoPedido } : {}),
       ...(c.manifiesto ? { manifiesto: c.manifiesto } : {}),
+      ...(c.despachadoPor ? { despachadoPor: c.despachadoPor } : {}),
+      ...(Array.isArray(c.consolidadoFacturas) && c.consolidadoFacturas.length > 0 ? { consolidadoFacturas: c.consolidadoFacturas } : {}),
       ...(c.isSplit ? { isSplit: c.isSplit } : {}),
       ...(c.creadoPor ? { creadoPor: c.creadoPor } : {}),
       ...(c.creadoEn ? { creadoEn: c.creadoEn } : {}),
@@ -253,6 +260,8 @@ const decompressOrderFromCloud = (c: any): Order => {
     ...(c.di ? { direccion: c.di } : {}),
     ...(c.tp ? { tipoPedido: c.tp } : {}),
     ...(c.mf ? { manifiesto: c.mf } : {}),
+    ...(c.dp ? { despachadoPor: c.dp } : {}),
+    ...(Array.isArray(c.cfac) && c.cfac.length > 0 ? { consolidadoFacturas: c.cfac } : {}),
     ...(c.sp ? { isSplit: c.sp } : {}),
     ...(c.cp ? { creadoPor: c.cp } : {}),
     ...(c.cen ? { creadoEn: c.cen } : {}),
@@ -582,6 +591,7 @@ export default function App() {
   const [despachadoPage, setDespachadoPage] = useState(1);
   const [despachadoItemsPerPage, setDespachadoItemsPerPage] = useState(15);
   const [despachadoSortOrder, setDespachadoSortOrder] = useState<'pv_asc' | 'pv_desc'>('pv_desc');
+  const [expandConsolidadoDespachados, setExpandConsolidadoDespachados] = useState(true);
   const [pendienteSearch, setPendienteSearch] = useState('');
   const [pendientePage, setPendientePage] = useState(1);
   const [pendienteSortOrder, setPendienteSortOrder] = useState<'pv_asc' | 'pv_desc'>('pv_desc');
@@ -602,7 +612,8 @@ export default function App() {
     despachadoFilterPv,
     despachadoFilterMes,
     despachadoItemsPerPage,
-    despachadoSortOrder
+    despachadoSortOrder,
+    expandConsolidadoDespachados
   ]);
 
   useEffect(() => {
@@ -627,6 +638,7 @@ export default function App() {
   const [consolidatedErrors, setConsolidatedErrors] = useState<string[]>([]);
   const [consolidatedTripData, setConsolidatedTripData] = useState({
     manifiestoId: '',
+    despachadoPor: '',
     transportadora: '',
     placa: '',
     conductor: '',
@@ -1567,6 +1579,10 @@ export default function App() {
 
   const handleUpdateOrders = (updatedOrdersList: Order[]) => {
     const filled = updatedOrdersList.map(fillBillingDefaults);
+    const authorStamp = currentUser
+      ? `${currentUser.nombre} (${currentUser.email})`
+      : 'Sistema Logístico';
+    const nowIso = new Date().toISOString();
     const touchedBatch: Order[] = [];
     const updated = orders.map(o => {
       const match = filled.find(f => 
@@ -1574,7 +1590,13 @@ export default function App() {
         (!f.isSplit && !o.isSplit && f.pv && o.pv && f.pv.toString().trim().toLowerCase() === o.pv.toString().trim().toLowerCase())
       );
       if (match) {
-        const merged = { ...o, ...match, id: o.id };
+        const merged = {
+          ...o,
+          ...match,
+          id: o.id,
+          modificadoPor: match.modificadoPor || o.modificadoPor || authorStamp,
+          modificadoEn: match.modificadoEn || nowIso
+        };
         touchedBatch.push(merged);
         return merged;
       }
@@ -2989,9 +3011,10 @@ export default function App() {
     const foundPlaca = targets.find(t => t.placa)?.placa || '';
     const foundDriver = targets.find(t => t.conductor)?.conductor || '';
     const foundPhone = targets.find(t => t.celular)?.celular || '';
+    const foundDispatcher = targets.find(t => t.despachadoPor)?.despachadoPor || currentUser?.nombre || '';
     const totalFact = mapped.reduce((sum, it) => sum + (Number(it.facturado) || 0), 0);
 
-    const autoManifiesto = 'MAN-' + new Date().getFullYear() + '-' + String(Math.floor(1000 + Math.random() * 9000));
+    const autoManifiesto = targets.find(t => t.manifiesto)?.manifiesto || ('MAN-' + new Date().getFullYear() + '-' + String(Math.floor(1000 + Math.random() * 9000)));
     
     // Auto-calculate initial trip freight using carrier target % if available, else sum of current fletes
     let initialTripFlete = 0;
@@ -3003,6 +3026,7 @@ export default function App() {
 
     setConsolidatedTripData({
       manifiestoId: autoManifiesto,
+      despachadoPor: foundDispatcher,
       transportadora: foundCarrier,
       placa: foundPlaca,
       conductor: foundDriver,
@@ -3028,12 +3052,39 @@ export default function App() {
       placa: order.placa || 'N/A',
       conductor: order.conductor || 'N/A',
       celular: order.celular || '',
+      despachadoPor: order.despachadoPor || currentUser?.nombre || '',
       fleteTotal: Number(order.flete) || 0,
       orders: [order],
       porcentajeFijado: matched?.porcentajeValor,
       observaciones: order.obs || ''
     };
     printManifestDocument(data);
+  };
+
+  const handlePrintManifestGroup = (groupOrders: Order[], manifiestoLabel?: string) => {
+    if (!groupOrders || groupOrders.length === 0) return;
+    if (groupOrders.length === 1) {
+      handlePrintIndividualManifest(groupOrders[0]);
+      return;
+    }
+    const first = groupOrders[0];
+    const transportadora = groupOrders.find(o => o.transportadora)?.transportadora || 'NO ASIGNADA';
+    const matched = carriers.find(c => c.nombre.trim().toUpperCase() === transportadora.trim().toUpperCase());
+    const totalTripFlete = groupOrders.reduce((sum, o) => sum + (Number(o.flete) || 0), 0);
+    printManifestDocument({
+      manifiestoId: manifiestoLabel || first.manifiesto || ('MAN-' + first.id.replace('SOL-', '')),
+      tipo: 'CONSOLIDADO',
+      fechaSalida: groupOrders.find(o => o.fechaSalida)?.fechaSalida || first.fechaFactura || new Date().toISOString().split('T')[0],
+      transportadora,
+      placa: groupOrders.find(o => o.placa)?.placa || 'N/A',
+      conductor: groupOrders.find(o => o.conductor)?.conductor || 'N/A',
+      celular: groupOrders.find(o => o.celular)?.celular || '',
+      despachadoPor: groupOrders.find(o => o.despachadoPor)?.despachadoPor || currentUser?.nombre || '',
+      fleteTotal: totalTripFlete,
+      orders: [...groupOrders].sort(compareOrdersByPvAsc),
+      porcentajeFijado: matched?.porcentajeValor,
+      observaciones: first.obs || ''
+    });
   };
 
   const handlePrintCurrentOrderManifest = () => {
@@ -3045,6 +3096,8 @@ export default function App() {
     if (consolidatedItems.length === 0) return;
     const totalFact = consolidatedItems.reduce((acc, it) => acc + (Number(it.facturado) || 0), 0);
     const totalTripFlete = Number(consolidatedTripData.fleteTotalViaje) || 0;
+    const despachador = consolidatedTripData.despachadoPor?.trim() || currentUser?.nombre || 'Auxiliar de Despacho';
+    const facturasLote = Array.from(new Set(consolidatedItems.map(it => (it.factura || '').trim().toUpperCase()).filter(Boolean)));
     let assignedSum = 0;
 
     const mappedOrders: Order[] = consolidatedItems.map((it, idx) => {
@@ -3100,6 +3153,8 @@ export default function App() {
         celular: consolidatedTripData.celular,
         fechaSalida: consolidatedTripData.fechaSalida,
         manifiesto: consolidatedTripData.manifiestoId,
+        despachadoPor: despachador,
+        consolidadoFacturas: facturasLote,
         estado: 'Despachado'
       };
     });
@@ -3113,6 +3168,7 @@ export default function App() {
       placa: consolidatedTripData.placa,
       conductor: consolidatedTripData.conductor,
       celular: consolidatedTripData.celular,
+      despachadoPor: despachador,
       fleteTotal: totalTripFlete,
       orders: mappedOrders,
       porcentajeFijado: matched?.porcentajeValor,
@@ -3122,6 +3178,12 @@ export default function App() {
 
   const handleConfirmConsolidatedDispatch = () => {
     const errors: string[] = [];
+    if (!consolidatedTripData.manifiestoId?.trim()) {
+      errors.push('N° Manifiesto: Campo obligatorio para amarrar las facturas del consolidado.');
+    }
+    if (!consolidatedTripData.despachadoPor?.trim()) {
+      errors.push('Despachado Por (Responsable de Muelle): Campo obligatorio.');
+    }
     if (!consolidatedTripData.transportadora?.trim()) {
       errors.push('Empresa Transportadora: Selección obligatoria.');
     }
@@ -3170,6 +3232,11 @@ export default function App() {
 
     const totalFact = consolidatedItems.reduce((acc, it) => acc + (Number(it.facturado) || 0), 0);
     const totalTripFlete = Number(consolidatedTripData.fleteTotalViaje) || 0;
+    const despachadorFinal = consolidatedTripData.despachadoPor.trim().toUpperCase();
+    const manifiestoFinal = consolidatedTripData.manifiestoId.toUpperCase().trim();
+    const facturasLote = Array.from(
+      new Set(consolidatedItems.map(it => (it.factura || '').toUpperCase().trim()).filter(Boolean))
+    );
     let assignedSum = 0;
 
     const updatedOrdersList: Order[] = consolidatedItems.map((it, idx) => {
@@ -3186,7 +3253,7 @@ export default function App() {
       const original = orders.find(o => o.id === it.orderId);
       const authorStamp = currentUser 
         ? `${currentUser.nombre} (${currentUser.email})` 
-        : 'Julián Barrios (julianlogistica@latinproducts.com)';
+        : despachadorFinal;
 
       return {
         ...(original || {
@@ -3228,7 +3295,9 @@ export default function App() {
         conductor: consolidatedTripData.conductor.toUpperCase().trim(),
         celular: consolidatedTripData.celular.trim(),
         fechaSalida: consolidatedTripData.fechaSalida,
-        manifiesto: consolidatedTripData.manifiestoId.toUpperCase().trim(),
+        manifiesto: manifiestoFinal,
+        despachadoPor: despachadorFinal,
+        consolidadoFacturas: facturasLote,
         estado: 'Despachado',
         modificadoPor: authorStamp,
         modificadoEn: new Date().toISOString()
@@ -3240,13 +3309,14 @@ export default function App() {
     // Auto-generate printable manifest document
     const matched = carriers.find(c => c.nombre.trim().toUpperCase() === consolidatedTripData.transportadora.trim().toUpperCase());
     printManifestDocument({
-      manifiestoId: consolidatedTripData.manifiestoId,
+      manifiestoId: manifiestoFinal,
       tipo: 'CONSOLIDADO',
       fechaSalida: consolidatedTripData.fechaSalida,
       transportadora: consolidatedTripData.transportadora,
       placa: consolidatedTripData.placa,
       conductor: consolidatedTripData.conductor,
       celular: consolidatedTripData.celular,
+      despachadoPor: despachadorFinal,
       fleteTotal: totalTripFlete,
       orders: updatedOrdersList,
       porcentajeFijado: matched?.porcentajeValor,
@@ -3257,7 +3327,7 @@ export default function App() {
     setSelectedPendienteIds([]);
     setPSuccessToast({
       title: "DESPACHO CONSOLIDADO REGISTRADO",
-      message: `Se despacharon con éxito ${updatedOrdersList.length} pedidos bajo el Manifiesto N° ${consolidatedTripData.manifiestoId}.`
+      message: `Se despacharon ${updatedOrdersList.length} pedidos bajo ${manifiestoFinal} · Despachó: ${despachadorFinal}.`
     });
     setTimeout(() => setPSuccessToast(null), 6000);
   };
@@ -3492,8 +3562,14 @@ export default function App() {
     });
   }, [orders]);
 
-  const filteredDespachados = useMemo(() => {
+  const despachadosManifestMap = useMemo(() => {
+    return buildConsolidatedManifestMap(despachadosList);
+  }, [despachadosList]);
+
+  const filteredDespachadosData = useMemo(() => {
     let list = despachadosList;
+    let consolidatedGroups: ConsolidatedGroupSummary[] = [];
+    let directMatchIds = new Set<string>();
 
     // General keyword search
     if (despachadoSearch.trim()) {
@@ -3565,11 +3641,20 @@ export default function App() {
       });
     }
 
-    if (!despachadoSearch.trim()) {
+    const hasSearchQuery = Boolean(
+      despachadoSearch.trim() || despachadoFilterFactura.trim() || despachadoFilterPv.trim()
+    );
+
+    if (hasSearchQuery && expandConsolidadoDespachados && list.length > 0) {
+      const expandedRes = expandConsolidatedOrders(list, despachadosList);
+      list = expandedRes.expanded;
+      consolidatedGroups = expandedRes.groups;
+      directMatchIds = expandedRes.directMatchIds;
+    } else if (!despachadoSearch.trim()) {
       list = [...list].sort(despachadoSortOrder === 'pv_asc' ? compareOrdersByPvAsc : compareOrdersByPvDesc);
     }
 
-    return list;
+    return { list, consolidatedGroups, directMatchIds };
   }, [
     despachadosList,
     despachadoSearch,
@@ -3578,8 +3663,11 @@ export default function App() {
     despachadoFilterFactura,
     despachadoFilterPv,
     despachadoFilterMes,
-    despachadoSortOrder
+    despachadoSortOrder,
+    expandConsolidadoDespachados
   ]);
+
+  const filteredDespachados = filteredDespachadosData.list;
 
   const totalDespachadosPages = useMemo(() => {
     return Math.max(1, Math.ceil(filteredDespachados.length / despachadoItemsPerPage));
@@ -3683,7 +3771,9 @@ export default function App() {
       "Peso Facturado (kg)", 
       "Costo Flete ($)", 
       "Porcentaje Flete s/ Factura (%)", 
-      "Factura Provisión", 
+      "Factura Provisión",
+      "Manifiesto Consolidado",
+      "Despachado Por",
       "Observaciones"
     ];
     
@@ -3717,6 +3807,8 @@ export default function App() {
         o.flete || 0,
         pct,
         o.provision || '',
+        o.manifiesto || '',
+        o.despachadoPor || '',
         o.obs || ''
       ];
     });
@@ -4746,6 +4838,8 @@ export default function App() {
               orders={orders}
               customers={customers}
               carriers={carriers}
+              currentUser={currentUser}
+              usersRoster={loadUsersRoster()}
               onAddOrder={handleAddOrder}
               onAddOrders={handleAddOrders}
               onUpdateOrder={handleUpdateOrder}
@@ -4878,16 +4972,30 @@ export default function App() {
 
                 {/* Combined quick general filter fallback */}
                 <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-2 border-t border-slate-900/40 text-[10px] text-slate-500 font-mono">
-                  <div className="flex items-center gap-2">
-                    <span className="w-1.5 h-1.5 rounded-full bg-[#00ffa3] animate-pulse"></span>
-                    <span>Búsqueda general rápida:</span>
-                    <input 
-                      type="text" 
-                      placeholder="Buscar por ID, placa, ciudad..."
-                      value={despachadoSearch}
-                      onChange={e => setDespachadoSearch(e.target.value)}
-                      className="bg-slate-950/60 border border-slate-850 text-slate-300 rounded px-2 py-1 w-52 outline-none focus:border-hud-accent text-[9px]"
-                    />
+                  <div className="flex flex-wrap items-center gap-3">
+                    <div className="flex items-center gap-2">
+                      <span className="w-1.5 h-1.5 rounded-full bg-[#00ffa3] animate-pulse"></span>
+                      <span>Búsqueda general rápida:</span>
+                      <input 
+                        type="text" 
+                        placeholder="Manifiesto, despachador, placa, ciudad..."
+                        value={despachadoSearch}
+                        onChange={e => setDespachadoSearch(e.target.value)}
+                        className="bg-slate-950/60 border border-slate-850 text-slate-300 rounded px-2 py-1 w-60 outline-none focus:border-hud-accent text-[9.5px]"
+                      />
+                    </div>
+                    <label
+                      className="flex items-center gap-1.5 text-[10px] text-sky-400 cursor-pointer select-none bg-slate-950/70 border border-sky-500/30 px-2.5 py-1 rounded"
+                      title="Al buscar una factura o PV de un despacho consolidado, muestra automáticamente todas las demás facturas del mismo viaje y su transportadora"
+                    >
+                      <input
+                        type="checkbox"
+                        checked={expandConsolidadoDespachados}
+                        onChange={e => setExpandConsolidadoDespachados(e.target.checked)}
+                        className="accent-sky-400 w-3 h-3"
+                      />
+                      <span>🔗 Amarrar todas las facturas del consolidado</span>
+                    </label>
                   </div>
                   <div>
                     <span>Registros coincidentes: <strong className="text-[#00ffa3]">{filteredDespachados.length}</strong></span>
@@ -5012,6 +5120,70 @@ export default function App() {
                 </div>
               </div>
 
+              {/* Resumen del Despacho Consolidado Amarrado cuando hay búsqueda */}
+              {filteredDespachadosData.consolidatedGroups.length > 0 && (
+                <div className="space-y-3">
+                  {filteredDespachadosData.consolidatedGroups.map(group => (
+                    <div
+                      key={group.key}
+                      className="bg-sky-950/30 border border-sky-500/45 rounded-xl p-4 flex flex-col xl:flex-row xl:items-center justify-between gap-4 shadow-lg"
+                    >
+                      <div className="space-y-2">
+                        <div className="flex flex-wrap items-center gap-2.5 text-xs font-mono">
+                          <span className="inline-flex items-center gap-1.5 bg-sky-500/15 border border-sky-400/50 text-sky-300 px-2.5 py-0.5 rounded font-black uppercase">
+                            <Link2 className="w-3.5 h-3.5" /> CONSOLIDADO {group.manifiesto}
+                          </span>
+                          <span className="text-white font-bold">🚚 {group.transportadora}</span>
+                          <span className="text-slate-300">Placa: <strong className="text-white">{group.placa}</strong></span>
+                          <span className="text-slate-300">Conductor: <strong className="text-white">{group.conductor}</strong></span>
+                          {group.despachadoPor && (
+                            <span className="text-emerald-300 bg-emerald-950/60 border border-emerald-600/40 px-2 py-0.5 rounded font-bold text-[10.5px]">
+                              Despachó: {group.despachadoPor}
+                            </span>
+                          )}
+                        </div>
+                        <div className="flex flex-wrap items-center gap-1.5 text-[10.5px] font-mono">
+                          <span className="text-slate-400">Facturas amarradas en este viaje ({group.orders.length}):</span>
+                          {group.orders.map(sib => {
+                            const isDirect = filteredDespachadosData.directMatchIds.has(sib.id);
+                            return (
+                              <span
+                                key={sib.id}
+                                className={`px-2 py-0.5 rounded font-bold border ${
+                                  isDirect
+                                    ? 'bg-[#00ffa3]/20 border-[#00ffa3] text-[#00ffa3]'
+                                    : 'bg-slate-900 border-slate-700 text-sky-200'
+                                }`}
+                                title={`${sib.cliente} • ${sib.ciudad}`}
+                              >
+                                Fac {sib.factura || 'S/N'} <span className="text-yellow-400 font-normal">(PV {sib.pv})</span>
+                              </span>
+                            );
+                          })}
+                        </div>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-4 shrink-0">
+                        <div className="text-right font-mono text-[10.5px] space-y-0.5">
+                          <div className="text-slate-300">
+                            {group.totalCajas} cj • {group.totalPeso.toLocaleString('es-CO')} kg
+                          </div>
+                          <div className="text-slate-400">
+                            Facturado: <strong className="text-[#00ffa3]">${group.totalFacturado.toLocaleString('es-CO')}</strong> • Flete: <strong className="text-[#ffab00]">${group.totalFlete.toLocaleString('es-CO')}</strong>
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => handlePrintManifestGroup(group.orders, group.manifiesto)}
+                          className="bg-sky-500/20 hover:bg-sky-500/30 border border-sky-400/60 text-sky-200 font-mono font-bold text-[11px] px-3.5 py-2 rounded-lg flex items-center gap-1.5 cursor-pointer uppercase transition-all"
+                        >
+                          <Printer className="w-4 h-4 text-sky-300" /> Imprimir Manifiesto Consolidado
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+
               {/* Table rendering of dispatched orders */}
               <div className="bg-hud-card border border-hud-border/50 rounded-lg overflow-hidden">
                 <div className="overflow-x-auto">
@@ -5043,21 +5215,39 @@ export default function App() {
                           const pct = actualVal > 0 ? (o.flete / actualVal) * 100 : 0;
                           const matchedCarrier = carriers.find(c => c.nombre.trim().toUpperCase() === (o.transportadora || '').trim().toUpperCase());
                           const pctFijado = matchedCarrier?.porcentajeValor;
+                          const manKey = String(o.manifiesto || '').trim().toUpperCase();
+                          const groupSiblings = manKey ? (despachadosManifestMap.get(manKey) || []) : [];
+                          const isConsolidated = groupSiblings.length >= 2;
+                          const isLinkedSiblingHighlight =
+                            filteredDespachadosData.directMatchIds.size > 0 &&
+                            !filteredDespachadosData.directMatchIds.has(o.id);
                           
                           let colorClass = "text-[#00ffa3] font-extrabold";
                           if (pct > 15) colorClass = "text-rose-400 font-extrabold";
                           else if (pct > 10) colorClass = "text-hud-orange font-extrabold";
 
                           return (
-                            <tr key={o.id} className="hover:bg-slate-900/10">
+                            <tr key={o.id} className={`hover:bg-slate-900/10 ${isLinkedSiblingHighlight ? 'bg-sky-950/15' : ''}`}>
                               <td className="p-4 font-bold text-white">{o.id} <span className="text-[9px] block text-slate-500">PV: <span className="text-yellow-400 font-bold">{o.pv}</span></span></td>
                               <td className="p-4 font-sans font-medium text-white">{o.cliente}</td>
                               <td className="p-4 font-sans text-slate-400">
                                 <div>{o.ciudad}</div>
                                 <div className="text-[10px] text-slate-500 font-mono font-medium">{o.transportadora}</div>
+                                {o.despachadoPor && (
+                                  <div className="text-[9.5px] text-emerald-300 font-mono mt-0.5" title={`Despachado en muelle por: ${o.despachadoPor}`}>
+                                    👤 Despachó: <strong>{o.despachadoPor}</strong>
+                                  </div>
+                                )}
                               </td>
                               <td className="p-4 font-bold text-white">{o.placa || "N/A"}</td>
-                              <td className="p-4 text-[#00ffa3] font-bold">{o.factura || "FALTANTE"}</td>
+                              <td className="p-4 text-[#00ffa3] font-bold">
+                                <div>{o.factura || "FALTANTE"}</div>
+                                {isLinkedSiblingHighlight && (
+                                  <span className="text-[8.5px] text-sky-300 bg-sky-950/70 border border-sky-600/40 px-1 py-0.5 rounded inline-block mt-0.5 font-normal">
+                                    🔗 Mismo Consolidado
+                                  </span>
+                                )}
+                              </td>
                               <td className="p-4 text-center">
                                 <span className="text-white font-bold">{o.cajasFact || o.cajas}</span>
                                 <span className="text-[10px] text-slate-500 font-normal"> / {o.cajas}</span>
@@ -5094,16 +5284,21 @@ export default function App() {
                               <td className="p-4 text-center">
                                 <div className="flex flex-col items-center gap-1">
                                   {o.manifiesto ? (
-                                    <span className="text-[8.5px] font-mono font-bold text-sky-400 bg-sky-950/60 border border-sky-800/60 px-1.5 py-0.5 rounded truncate max-w-[110px]" title={o.manifiesto}>
-                                      {o.manifiesto}
-                                    </span>
+                                    <button
+                                      type="button"
+                                      onClick={() => setDespachadoSearch(o.manifiesto || '')}
+                                      className="text-[8.5px] font-mono font-bold text-sky-400 bg-sky-950/60 hover:bg-sky-900/70 border border-sky-800/60 px-1.5 py-0.5 rounded truncate max-w-[130px] cursor-pointer"
+                                      title={`Filtrar todas las facturas del manifiesto ${o.manifiesto}`}
+                                    >
+                                      {isConsolidated ? `🔗 ${o.manifiesto} (${groupSiblings.length})` : o.manifiesto}
+                                    </button>
                                   ) : null}
                                   <button
-                                    onClick={() => handlePrintIndividualManifest(o)}
+                                    onClick={() => isConsolidated ? handlePrintManifestGroup(groupSiblings, o.manifiesto) : handlePrintIndividualManifest(o)}
                                     className="bg-slate-900 hover:bg-slate-800 border border-hud-accent/40 text-hud-accent px-2 py-1 rounded text-[10px] font-mono tracking-wider flex items-center gap-1 cursor-pointer font-bold transition-all shadow-sm"
-                                    title="Imprimir Manifiesto Oficial de Carga"
+                                    title={isConsolidated ? `Imprimir Manifiesto Consolidado completo (${groupSiblings.length} facturas)` : 'Imprimir Manifiesto Oficial de Carga'}
                                   >
-                                    <Printer className="w-3 h-3 text-hud-accent" /> Manifiesto
+                                    <Printer className="w-3 h-3 text-hud-accent" /> {isConsolidated ? `Consolidado (${groupSiblings.length})` : 'Manifiesto'}
                                   </button>
                                 </div>
                               </td>
@@ -6522,17 +6717,17 @@ export default function App() {
               </div>
             )}
 
-            {/* ETAPA 2: DESPACHO / MUELLE (JULIÁN BARRIOS) */}
+            {/* ETAPA 2: DESPACHO / MUELLE */}
             {orderFormActiveStep === 'despacho' && (
               <div className="space-y-4 animate-fade-in">
                 {editingOrder.tipoPedido === 'EMPLEADO' ? (
                   <div className="bg-[#00c9a7]/10 border border-[#00c9a7]/30 p-2.5 rounded-lg text-[10px] font-mono text-[#00c9a7] flex items-center justify-between">
-                    <span>👤 <strong>ETAPA 2: ENTREGA INTERNA / DESPACHO A EMPLEADO</strong> — Responsable: Julián Barrios / Logística</span>
+                    <span>👤 <strong>ETAPA 2: ENTREGA INTERNA / DESPACHO A EMPLEADO</strong> — Despacha: {editingOrder.despachadoPor || currentUser?.nombre || 'Logística'}</span>
                     <span className="text-emerald-400 font-bold">* No requiere transportadora, vehículo ni flete ($0). Facturación obligatoria.</span>
                   </div>
                 ) : (
                   <div className="bg-[#00c9a7]/5 border border-[#00c9a7]/20 p-2.5 rounded-lg text-[10px] font-mono text-[#00c9a7] flex items-center justify-between">
-                    <span>🚛 <strong>ETAPA 2: OPERACIÓN DE CARGUE Y DESPACHO EN MUELLE</strong> — Responsable: Julián Barrios / Logística</span>
+                    <span>🚛 <strong>ETAPA 2: OPERACIÓN DE CARGUE Y DESPACHO EN MUELLE</strong> — Despacha: {editingOrder.despachadoPor || currentUser?.nombre || 'Logística'}</span>
                     <span className="text-amber-400 font-bold">* Campos obligatorios de despacho (Hora entrega opcional)</span>
                   </div>
                 )}
@@ -6902,6 +7097,26 @@ export default function App() {
                         className="bg-slate-950 border border-slate-850 text-slate-300 rounded p-2.5 w-full outline-none text-xs"
                       />
                     </div>
+
+                    {/* Despachado Por */}
+                    <div className="space-y-1">
+                      <label className="text-[10px] text-[#00ffa3] font-bold uppercase block">
+                        Despachado Por (Responsable Muelle)
+                      </label>
+                      <input
+                        type="text"
+                        list="etapa2DespachadoresList"
+                        placeholder={currentUser?.nombre || 'Nombre quien despacha...'}
+                        value={editingOrder.despachadoPor || ''}
+                        onChange={e => setEditingOrder({ ...editingOrder, despachadoPor: e.target.value.toUpperCase() })}
+                        className="bg-slate-950 border border-[#00ffa3]/40 text-white font-bold rounded p-2.5 w-full outline-none text-xs focus:border-[#00ffa3]"
+                      />
+                      <datalist id="etapa2DespachadoresList">
+                        {loadUsersRoster().map(u => (
+                          <option key={u.id} value={u.nombre}>{u.cargo}</option>
+                        ))}
+                      </datalist>
+                    </div>
                   </div>
                 )}
 
@@ -7110,6 +7325,12 @@ export default function App() {
                   <span className="text-slate-500">· {editingOrder.creadoEn.split('T')[0]}</span>
                 )}
               </div>
+              {editingOrder.despachadoPor && (
+                <div className="flex items-center gap-1.5 text-emerald-300">
+                  <span>Despachado por:</span>
+                  <strong className="text-emerald-400">{editingOrder.despachadoPor}</strong>
+                </div>
+              )}
               {editingOrder.modificadoPor && (
                 <div className="flex items-center gap-1.5 text-slate-400">
                   <span>Modificado por:</span>
@@ -7244,6 +7465,9 @@ export default function App() {
                       }
 
                       let orderToSave: Order = { ...editingOrder };
+                      if (!orderToSave.despachadoPor?.trim() && isDespachoOrBeyond && currentUser?.nombre) {
+                        orderToSave.despachadoPor = currentUser.nombre.toUpperCase();
+                      }
                       if (isEmp) {
                         orderToSave.flete = 0;
                         orderToSave.provision = '';
@@ -7323,7 +7547,9 @@ export default function App() {
                   <span className="text-xs font-bold text-[#00ffa3] uppercase tracking-wider flex items-center gap-2">
                     📋 1. DATOS DEL VIAJE, VEHÍCULO Y OPERADOR LOGÍSTICO
                   </span>
-                  <span className="text-[10px] text-slate-400">Responsable de Muelle: Julián Barrios</span>
+                  <span className="text-[10px] text-emerald-300 font-bold">
+                    Despacha en Muelle: {consolidatedTripData.despachadoPor || currentUser?.nombre || 'Por asignar'}
+                  </span>
                 </div>
 
                 <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-4 gap-3 text-xs">
@@ -7405,6 +7631,24 @@ export default function App() {
                     />
                   </div>
 
+                  {/* Despachado Por */}
+                  <div className="space-y-1">
+                    <label className="text-[10px] text-[#00ffa3] font-bold uppercase block">Despachado Por (Muelle) *</label>
+                    <input
+                      type="text"
+                      list="consolidatedDespachadoresList"
+                      value={consolidatedTripData.despachadoPor}
+                      onChange={e => setConsolidatedTripData({ ...consolidatedTripData, despachadoPor: e.target.value.toUpperCase() })}
+                      placeholder="Quien despacha..."
+                      className="bg-slate-950 border border-[#00ffa3]/60 text-white font-bold rounded p-2 w-full outline-none focus:border-[#00ffa3]"
+                    />
+                    <datalist id="consolidatedDespachadoresList">
+                      {loadUsersRoster().map(u => (
+                        <option key={u.id} value={u.nombre}>{u.cargo}</option>
+                      ))}
+                    </datalist>
+                  </div>
+
                   {/* Conductor */}
                   <div className="space-y-1">
                     <label className="text-[10px] text-slate-300 font-bold uppercase block">Nombre Conductor *</label>
@@ -7430,7 +7674,7 @@ export default function App() {
                   </div>
 
                   {/* Flete Total del Viaje ($ COP) */}
-                  <div className="space-y-1 sm:col-span-2">
+                  <div className="space-y-1">
                     <div className="flex items-center justify-between">
                       <label className="text-[10px] text-[#ffab00] font-bold uppercase block">
                         Flete Total del Viaje ($ COP) *

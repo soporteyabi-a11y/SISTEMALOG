@@ -510,6 +510,7 @@ export interface ManifestPrintData {
   placa: string;
   conductor: string;
   celular?: string;
+  despachadoPor?: string;
   fleteTotal: number;
   orders: Order[];
   porcentajeFijado?: number;
@@ -525,6 +526,7 @@ export function printManifestDocument(data: ManifestPrintData) {
     placa,
     conductor,
     celular,
+    despachadoPor,
     fleteTotal,
     orders,
     porcentajeFijado,
@@ -739,6 +741,12 @@ export function printManifestDocument(data: ManifestPrintData) {
           <strong>${orders.length} ${orders.length === 1 ? 'Pedido / Factura' : 'Pedidos / Facturas'}</strong>
         </td>
       </tr>
+      <tr>
+        <td colspan="3">
+          <span style="color: #64748b; font-size: 8.5px; margin-right: 6px;">DESPACHADO EN MUELLE POR:</span>
+          <strong style="color: #0f172a;">${despachadoPor?.trim() || orders.find(o => o.despachadoPor)?.despachadoPor || 'Auxiliar de Despacho / Logística'}</strong>
+        </td>
+      </tr>
     </table>
 
     <!-- Tabla Detallada de Mercancía y Fletes Prorrateados -->
@@ -783,7 +791,7 @@ export function printManifestDocument(data: ManifestPrintData) {
       <div class="sig-box">
         <div style="height: 38px;"></div>
         <div class="sig-title">DESPACHADO EN MUELLE</div>
-        <div>Julián Barrios / Auxiliar de Despacho</div>
+        <div>${despachadoPor?.trim() || orders.find(o => o.despachadoPor)?.despachadoPor || 'Auxiliar de Despacho'}</div>
         <div style="font-size: 8px; color: #64748b;">LATIN PRODUCTS S.A.S.</div>
       </div>
       <div class="sig-box">

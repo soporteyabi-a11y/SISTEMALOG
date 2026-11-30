@@ -4,20 +4,29 @@
  */
 
 import React, { useState, useEffect, useMemo, useRef } from 'react';
-import { Order, Customer, Carrier } from '../types';
-import { matchOrderSearch, sortOrdersBySearchRelevance, compareOrdersByPvAsc, compareOrdersByPvDesc } from '../utils/searchHelper';
+import { Order, Customer, Carrier, AppUser } from '../types';
+import {
+  matchOrderSearch,
+  sortOrdersBySearchRelevance,
+  compareOrdersByPvAsc,
+  compareOrdersByPvDesc,
+  expandConsolidatedOrders,
+  ConsolidatedGroupSummary
+} from '../utils/searchHelper';
 import * as XLSX from 'xlsx';
 import { 
   Plus, FileSpreadsheet, Search, CheckCircle, Clock, Trash2, 
   MapPin, Clipboard, Tag, Calendar, User, Truck, DollarSign, Upload, AlertTriangle, RefreshCw,
-  ChevronLeft, ChevronRight, Printer
+  ChevronLeft, ChevronRight, Printer, Link2
 } from 'lucide-react';
-import { printSingleOrder } from '../utils/printRequest';
+import { printSingleOrder, printManifestDocument } from '../utils/printRequest';
 
 interface OrdersModuleProps {
   orders: Order[];
   customers: Customer[];
   carriers: Carrier[];
+  currentUser?: AppUser | null;
+  usersRoster?: AppUser[];
   onAddOrder: (order: Order) => void;
   onAddOrders?: (orders: Order[]) => void;
   onUpdateOrder: (order: Order) => void;
@@ -30,12 +39,13 @@ interface OrdersModuleProps {
 }
 
 export default function OrdersModule({ 
-  orders, customers, carriers, onAddOrder, onAddOrders, onUpdateOrder, onUpdateOrders, onDeleteOrder, onOpenOrderForm,
+  orders, customers, carriers, currentUser, usersRoster = [], onAddOrder, onAddOrders, onUpdateOrder, onUpdateOrders, onDeleteOrder, onOpenOrderForm,
   onDeleteImportedOrders, onResetDatabase, onDeduplicateOrders
 }: OrdersModuleProps) {
   const [searchTerm, setSearchTerm] = useState('');
   const [statusFilter, setStatusFilter] = useState('');
   const [carrierFilter, setCarrierFilter] = useState('');
+  const [expandConsolidados, setExpandConsolidados] = useState(true);
   const [itemsPerPage, setItemsPerPage] = useState(15);
   const [sortOrder, setSortOrder] = useState<'pv_desc' | 'pv_asc' | 'id_desc' | 'id_asc' | 'date_desc' | 'date_asc' | 'client_asc'>('pv_desc');
   const [currentPage, setCurrentPage] = useState(1);
@@ -63,13 +73,21 @@ export default function OrdersModule({
   const [maintenancePin, setMaintenancePin] = useState('');
   const [maintenanceError, setMaintenanceError] = useState('');
 
-  // Filters and Sorting
-  const filteredOrders = useMemo(() => {
+  // Filters and Sorting (with automatic Consolidated Invoice Expansion)
+  const filteredData = useMemo(() => {
     let result = [...orders];
+    let consolidatedGroups: ConsolidatedGroupSummary[] = [];
+    let directMatchIds = new Set<string>();
 
     if (searchTerm.trim()) {
       result = result.filter(o => matchOrderSearch(o, searchTerm));
       result = sortOrdersBySearchRelevance(result, searchTerm);
+      if (expandConsolidados) {
+        const expandedRes = expandConsolidatedOrders(result, orders);
+        result = expandedRes.expanded;
+        consolidatedGroups = expandedRes.groups;
+        directMatchIds = expandedRes.directMatchIds;
+      }
     }
 
     if (statusFilter) {
@@ -107,8 +125,10 @@ export default function OrdersModule({
       }
     }
 
-    return result;
-  }, [orders, searchTerm, statusFilter, carrierFilter, sortOrder]);
+    return { list: result, consolidatedGroups, directMatchIds };
+  }, [orders, searchTerm, expandConsolidados, statusFilter, carrierFilter, sortOrder]);
+
+  const filteredOrders = filteredData.list;
 
   // Bulk values for consolidation selection
   const consolidatedStats = useMemo(() => {
@@ -158,6 +178,9 @@ export default function OrdersModule({
   };
 
   // Mass change state for Consolidation form
+  const [consoManifiesto, setConsoManifiesto] = useState('');
+  const [consoDespachadoPor, setConsoDespachadoPor] = useState('');
+  const [consoError, setConsoError] = useState('');
   const [consoCarrier, setConsoOperador] = useState('');
   const [consoPlaca, setConsoPlaca] = useState('');
   const [consoConductor, setConsoConductor] = useState('');
@@ -179,6 +202,30 @@ export default function OrdersModule({
         lastSelectedIdsRef.current = [...selectedIds];
         const selected = orders.filter(o => selectedIds.includes(o.id));
         const todayStr = new Date().toISOString().split('T')[0];
+
+        const existingMan = selected.find(o => o.manifiesto && o.manifiesto.trim())?.manifiesto?.trim();
+        const autoMan = existingMan || ('MAN-' + new Date().getFullYear() + '-' + String(Math.floor(1000 + Math.random() * 9000)));
+        const existingDespachador = selected.find(o => o.despachadoPor && o.despachadoPor.trim())?.despachadoPor?.trim() || currentUser?.nombre || '';
+        setConsoManifiesto(prev => prev || autoMan);
+        setConsoDespachadoPor(prev => prev || existingDespachador);
+        setConsoError('');
+        if (!consoCarrier) {
+          const foundCarrier = selected.find(o => o.transportadora)?.transportadora || '';
+          if (foundCarrier) setConsoOperador(foundCarrier);
+        }
+        if (!consoPlaca) {
+          const foundPlaca = selected.find(o => o.placa)?.placa || '';
+          if (foundPlaca) setConsoPlaca(foundPlaca);
+        }
+        if (!consoConductor) {
+          const foundDriver = selected.find(o => o.conductor)?.conductor || '';
+          if (foundDriver) setConsoConductor(foundDriver);
+        }
+        if (!consoCelular) {
+          const foundPhone = selected.find(o => o.celular)?.celular || '';
+          if (foundPhone) setConsoCelular(foundPhone);
+        }
+
         setConsoOrders(selected.map(o => {
           let initFacturado = o.facturado;
           const numFactura = Number(String(o.factura).replace(/[^0-9]/g, ''));
@@ -206,7 +253,7 @@ export default function OrdersModule({
         setConsoOrders([]);
       }
     }
-  }, [isConsoOpen, selectedIds, orders]);
+  }, [isConsoOpen, selectedIds, orders, currentUser]);
 
   const handleUpdateConsoOrder = (id: string, field: keyof Order, value: any) => {
     setConsoOrders(prev => prev.map(o => {
@@ -323,15 +370,25 @@ export default function OrdersModule({
     }
   }, [consoCarrier, carriers]);
 
-  const handleApplyConsolidation = () => {
-    // Updates all selected orders
-    const updatedOrdersList: Order[] = [];
-    consoOrders.forEach(co => {
+  const buildConsolidatedBatchOrders = (manifiestoFinal: string, despachadorFinal: string): Order[] => {
+    const facturasLote = Array.from(
+      new Set(
+        consoOrders
+          .map(c => String(c.factura || '').trim().toUpperCase())
+          .filter(Boolean)
+      )
+    );
+    const authorStamp = currentUser
+      ? `${currentUser.nombre} (${currentUser.email})`
+      : despachadorFinal;
+    const nowIso = new Date().toISOString();
+
+    return consoOrders.map(co => {
       let finalFacturado = co.facturado;
       const numFactura = Number(String(co.factura).replace(/[^0-9]/g, ''));
       if (
-        !finalFacturado || 
-        finalFacturado === numFactura || 
+        !finalFacturado ||
+        finalFacturado === numFactura ||
         (finalFacturado > 0 && finalFacturado < 100000 && co.venta > 100000)
       ) {
         finalFacturado = co.venta;
@@ -352,18 +409,40 @@ export default function OrdersModule({
         finalFlete = 0;
       }
 
-      updatedOrdersList.push({
+      return {
         ...co,
+        factura: (co.factura || '').toUpperCase().trim(),
         facturado: finalFacturado,
         estado: (consoEstado || 'Despachado') as any,
-        transportadora: consoCarrier || co.transportadora,
-        placa: consoPlaca || co.placa,
-        conductor: consoConductor || co.conductor,
-        celular: consoCelular || co.celular,
+        transportadora: (consoCarrier || co.transportadora || '').toUpperCase().trim(),
+        placa: (consoPlaca || co.placa || '').toUpperCase().trim(),
+        conductor: (consoConductor || co.conductor || '').toUpperCase().trim(),
+        celular: (consoCelular || co.celular || '').trim(),
         flete: finalFlete,
-        fechaSalida: consoHoraSalida ? consoHoraSalida.split('T')[0] : (co.fechaSalida || co.fechaFactura || co.fechaIngreso || new Date().toISOString().split('T')[0])
-      });
+        manifiesto: manifiestoFinal,
+        despachadoPor: despachadorFinal,
+        consolidadoFacturas: facturasLote,
+        fechaSalida: consoHoraSalida ? consoHoraSalida.split('T')[0] : (co.fechaSalida || co.fechaFactura || co.fechaIngreso || new Date().toISOString().split('T')[0]),
+        modificadoPor: authorStamp,
+        modificadoEn: nowIso
+      };
     });
+  };
+
+  const handleApplyConsolidation = () => {
+    if (!consoCarrier.trim()) {
+      setConsoError('Seleccione la transportadora del despacho consolidado.');
+      return;
+    }
+    if (!consoDespachadoPor.trim()) {
+      setConsoError('Indique el nombre de la persona que despacha en muelle (Despachado Por).');
+      return;
+    }
+    setConsoError('');
+
+    const manifiestoFinal = (consoManifiesto.trim() || ('MAN-' + new Date().getFullYear() + '-' + String(Math.floor(1000 + Math.random() * 9000)))).toUpperCase();
+    const despachadorFinal = consoDespachadoPor.trim().toUpperCase();
+    const updatedOrdersList = buildConsolidatedBatchOrders(manifiestoFinal, despachadorFinal);
 
     if (onUpdateOrders) {
       onUpdateOrders(updatedOrdersList);
@@ -371,9 +450,17 @@ export default function OrdersModule({
       updatedOrdersList.forEach(onUpdateOrder);
     }
 
+    setSuccessToast({
+      title: 'CONSOLIDADO PROCESADO',
+      message: `${updatedOrdersList.length} órdenes amarradas bajo ${manifiestoFinal} · Despachó: ${despachadorFinal}`
+    });
+    setTimeout(() => setSuccessToast(null), 5000);
+
     setSelectedItems([]);
     setIsConsoOpen(false);
     // Reset conso inputs
+    setConsoManifiesto('');
+    setConsoDespachadoPor('');
     setConsoOperador('');
     setConsoPlaca('');
     setConsoConductor('');
@@ -1008,7 +1095,18 @@ export default function OrdersModule({
       {/* Advanced Filters */}
       <div className="bg-hud-card border border-hud-border/50 rounded-lg p-4 grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-3">
         <div className="space-y-1">
-          <label className="text-[10px] text-slate-400 font-mono tracking-widest uppercase">Palabra Clave</label>
+          <div className="flex items-center justify-between gap-2">
+            <label className="text-[10px] text-slate-400 font-mono tracking-widest uppercase">Palabra Clave</label>
+            <label className="flex items-center gap-1 text-[9.5px] text-sky-400 font-mono cursor-pointer select-none" title="Al buscar una factura, mostrar también todas las demás facturas del mismo consolidado y su transportadora">
+              <input
+                type="checkbox"
+                checked={expandConsolidados}
+                onChange={e => setExpandConsolidados(e.target.checked)}
+                className="accent-sky-400 w-3 h-3"
+              />
+              <span>Amarrar Consolidado</span>
+            </label>
+          </div>
           <div className="relative">
             <Search className="w-4 h-4 text-slate-500 absolute left-2.5 top-1/2 -translate-y-1/2" />
             <input 
@@ -1018,7 +1116,7 @@ export default function OrdersModule({
               autoComplete="one-time-code"
               autoCorrect="off"
               spellCheck="false"
-              placeholder="Buscar PV, OC, Cliente, Localidad..."
+              placeholder="PV, Factura, Manifiesto, Cliente..."
               value={searchTerm}
               onChange={e => { setSearchTerm(e.target.value); setCurrentPage(1); }}
               className="bg-slate-950/80 border border-slate-800 text-xs rounded px-8 py-2 w-full text-white outline-none focus:border-hud-accent/60"
@@ -1098,6 +1196,72 @@ export default function OrdersModule({
           </button>
         </div>
       </div>
+
+      {/* Consolidated Trip Summary Banner when search matches any invoice inside a consolidado */}
+      {searchTerm.trim() && filteredData.consolidatedGroups.length > 0 && (
+        <div className="space-y-2.5">
+          {filteredData.consolidatedGroups.map(group => {
+            const matchedCarrier = carriers.find(c => c.nombre.trim().toUpperCase() === group.transportadora.trim().toUpperCase());
+            return (
+              <div key={group.key} className="bg-sky-950/25 border border-sky-500/40 rounded-lg p-3.5 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+                <div className="space-y-1.5">
+                  <div className="flex flex-wrap items-center gap-2 text-xs font-mono">
+                    <span className="inline-flex items-center gap-1.5 bg-sky-500/15 border border-sky-400/40 text-sky-300 px-2 py-0.5 rounded font-black uppercase">
+                      <Link2 className="w-3.5 h-3.5" /> CONSOLIDADO {group.manifiesto}
+                    </span>
+                    <span className="text-white font-bold">🚚 {group.transportadora}</span>
+                    {group.placa && group.placa !== 'N/A' && (
+                      <span className="text-slate-300">Placa: <strong className="text-white">{group.placa}</strong></span>
+                    )}
+                    {group.despachadoPor && (
+                      <span className="text-emerald-300 bg-emerald-950/50 border border-emerald-700/40 px-2 py-0.5 rounded text-[10px]">
+                        Despachó: <strong>{group.despachadoPor}</strong>
+                      </span>
+                    )}
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5 text-[10.5px] font-mono text-slate-300">
+                    <span className="text-slate-400">Facturas amarradas ({group.orders.length} pedidos):</span>
+                    {group.orders.map(sib => (
+                      <span
+                        key={sib.id}
+                        className="bg-slate-900 border border-slate-700 text-[#00ffa3] px-2 py-0.5 rounded font-bold"
+                        title={`${sib.cliente} • PV ${sib.pv}`}
+                      >
+                        Fac {sib.factura || 'S/N'} <span className="text-yellow-400 font-normal">(PV {sib.pv})</span>
+                      </span>
+                    ))}
+                  </div>
+                </div>
+                <div className="flex items-center gap-3 shrink-0">
+                  <div className="text-right font-mono text-[10.5px]">
+                    <div className="text-slate-400">Total Viaje: <strong className="text-[#00ffa3]">${group.totalFacturado.toLocaleString('es-CO')}</strong></div>
+                    <div className="text-slate-400">Flete: <strong className="text-amber-400">${group.totalFlete.toLocaleString('es-CO')}</strong></div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => printManifestDocument({
+                      manifiestoId: group.manifiesto,
+                      tipo: 'CONSOLIDADO',
+                      fechaSalida: group.fechaSalida || new Date().toISOString().split('T')[0],
+                      transportadora: group.transportadora,
+                      placa: group.placa,
+                      conductor: group.conductor,
+                      celular: group.celular,
+                      despachadoPor: group.despachadoPor,
+                      fleteTotal: group.totalFlete,
+                      orders: group.orders,
+                      porcentajeFijado: matchedCarrier?.porcentajeValor
+                    })}
+                    className="bg-sky-500/15 hover:bg-sky-500/25 border border-sky-400/50 text-sky-300 font-mono font-bold text-[10.5px] px-3 py-1.5 rounded flex items-center gap-1.5 cursor-pointer uppercase"
+                  >
+                    <Printer className="w-3.5 h-3.5" /> Manifiesto Consolidado
+                  </button>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
 
       {/* Orders Table inside card */}
       <div className="bg-hud-card border border-hud-border/70 rounded-lg overflow-hidden shadow-xl">
@@ -1223,22 +1387,44 @@ export default function OrdersModule({
                         <div className="font-bold text-white text-xs">{order.id}</div>
                         <div className="text-[10px] text-slate-400">PV: <span className="text-yellow-450 font-black text-yellow-400">{order.pv || 'N/A'}</span></div>
                         <div className="text-[9px] text-slate-500">OC: {order.oc || 'N/A'}</div>
+                        {order.manifiesto && (
+                          <div className="mt-1 inline-flex items-center gap-1 text-[8.5px] text-sky-300 bg-sky-950/60 border border-sky-700/50 px-1.5 py-0.5 rounded font-bold">
+                            <Link2 className="w-2.5 h-2.5" /> {order.manifiesto}
+                          </div>
+                        )}
                       </td>
                       <td className="p-4 text-slate-400">
                         <div>{order.fechaIngreso}</div>
                         {order.creadoPor && (
-                          <div className="text-[8.5px] text-teal-400 font-sans mt-0.5 truncate max-w-[110px]" title={`Registrado por: ${order.creadoPor}`}>
-                            👤 {order.creadoPor.split(' ')[0]}
+                          <div className="text-[8.5px] text-teal-400 font-sans mt-0.5 truncate max-w-[130px]" title={`Registrado por: ${order.creadoPor}`}>
+                            👤 Reg: {order.creadoPor.split(' ')[0]}
+                          </div>
+                        )}
+                        {order.despachadoPor && (
+                          <div className="text-[8.5px] text-emerald-300 font-sans mt-0.5 truncate max-w-[130px]" title={`Despachado en muelle por: ${order.despachadoPor}`}>
+                            🚚 Desp: {order.despachadoPor}
                           </div>
                         )}
                       </td>
-                      <td className="p-4 font-sans font-medium text-white max-w-xs truncate">{order.cliente}</td>
+                      <td className="p-4 font-sans font-medium text-white max-w-xs">
+                        <div className="truncate">{order.cliente}</div>
+                        {order.transportadora && (
+                          <div className="text-[9.5px] text-sky-400 font-mono mt-0.5 truncate">{order.transportadora}</div>
+                        )}
+                      </td>
                       <td className="p-4 font-sans text-slate-400">{order.ciudad}</td>
                       <td className="p-4 text-center font-bold text-white">{order.cajas}</td>
                       <td className="p-4 text-center text-slate-450">{order.peso.toLocaleString('es-CO')} kg</td>
                       <td className="p-4">
                         {order.factura ? (
-                          <span className="text-hud-green font-bold">{order.factura}</span>
+                          <div>
+                            <span className="text-hud-green font-bold block">{order.factura}</span>
+                            {searchTerm.trim() && filteredData.directMatchIds.size > 0 && !filteredData.directMatchIds.has(order.id) && (
+                              <span className="text-[8.5px] text-sky-300 bg-sky-950/70 border border-sky-600/40 px-1 py-0.5 rounded inline-block mt-0.5">
+                                🔗 Mismo Consolidado
+                              </span>
+                            )}
+                          </div>
                         ) : (
                           <span className="text-[9px] bg-red-500/10 border border-red-500/30 text-rose-400 px-1.5 py-0.5 rounded uppercase">Sin Factura</span>
                         )}
@@ -1350,13 +1536,70 @@ export default function OrdersModule({
         <div className="fixed inset-0 bg-slate-950/85 backdrop-blur-sm z-[11000] flex items-center justify-center p-4">
           <div className="bg-[#0b1220] border border-slate-800 rounded-xl max-w-6xl w-full p-6 shadow-[0_0_50px_rgba(0,0,0,0.8)] space-y-6 max-h-[95vh] overflow-y-auto">
             <div className="flex items-center justify-between pb-3 border-b border-slate-850">
-              <h3 className="text-base font-extrabold text-[#00e5ff] tracking-widest uppercase font-sans">
-                GESTIÓN DE DESPACHO CONSOLIDADO
-              </h3>
+              <div>
+                <h3 className="text-base font-extrabold text-[#00e5ff] tracking-widest uppercase font-sans">
+                  GESTIÓN DE DESPACHO CONSOLIDADO
+                </h3>
+                <p className="text-[10.5px] text-slate-400 font-mono mt-0.5">
+                  Amarra todas las facturas seleccionadas bajo un mismo manifiesto y registra quién realiza el despacho.
+                </p>
+              </div>
               <button onClick={() => setIsConsoOpen(false)} className="text-slate-400 hover:text-white text-lg transition-colors">✕</button>
             </div>
 
+            {consoError && (
+              <div className="bg-rose-950/60 border border-rose-500/50 text-rose-300 text-xs font-mono px-3 py-2 rounded-lg flex items-center gap-2">
+                <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0" />
+                <span>{consoError}</span>
+              </div>
+            )}
+
             <div className="grid grid-cols-1 md:grid-cols-2 gap-x-6 gap-y-4">
+              {/* Row 0: MANIFIESTO CONSOLIDADO & DESPACHADO POR */}
+              <div className="space-y-1">
+                <div className="flex items-center justify-between">
+                  <label className="text-[10px] text-sky-400 font-bold font-sans tracking-wider uppercase flex items-center gap-1.5">
+                    🔗 N° MANIFIESTO CONSOLIDADO
+                  </label>
+                  <button
+                    type="button"
+                    onClick={() => setConsoManifiesto('MAN-' + new Date().getFullYear() + '-' + String(Math.floor(1000 + Math.random() * 9000)))}
+                    className="text-[9.5px] text-sky-400 hover:underline font-mono cursor-pointer"
+                  >
+                    ⚡ Auto
+                  </button>
+                </div>
+                <input
+                  type="text"
+                  placeholder="Ej: MAN-2026-4418"
+                  value={consoManifiesto}
+                  onChange={e => setConsoManifiesto(e.target.value.toUpperCase())}
+                  className="bg-[#040812] border border-sky-500/50 text-sky-300 font-bold font-mono rounded-lg p-2.5 w-full outline-none focus:border-sky-400 transition-colors"
+                />
+              </div>
+
+              <div className="space-y-1">
+                <label className="text-[10px] text-[#00ffa3] font-bold font-sans tracking-wider uppercase flex items-center gap-1.5">
+                  👤 DESPACHADO POR (RESPONSABLE MUELLE) *
+                </label>
+                <input
+                  type="text"
+                  list="ordersConsoDespachadoresList"
+                  placeholder="Nombre de quien despacha..."
+                  value={consoDespachadoPor}
+                  onChange={e => {
+                    setConsoDespachadoPor(e.target.value);
+                    if (consoError) setConsoError('');
+                  }}
+                  className="bg-[#040812] border border-[#00ffa3]/50 text-white font-bold rounded-lg p-2.5 w-full outline-none focus:border-[#00ffa3] placeholder-slate-600 transition-colors"
+                />
+                <datalist id="ordersConsoDespachadoresList">
+                  {usersRoster.map(u => (
+                    <option key={u.id} value={u.nombre}>{u.cargo}</option>
+                  ))}
+                </datalist>
+              </div>
+
               {/* Row 1: ESTADO MASIVO & OPERADOR LOGÍSTICO */}
               <div className="space-y-1">
                 <label className="text-[10px] text-[#00ffa3] font-bold font-sans tracking-wider uppercase flex items-center gap-1.5">
@@ -1619,130 +1862,28 @@ export default function OrdersModule({
                 <button 
                   type="button"
                   onClick={() => {
-                    const printWindow = window.open('', '_blank');
-                    if (printWindow) {
-                      const html = `
-                        <html>
-                          <head>
-                            <title>DESPACHO CONSOLIDADO - ${consoCarrier || 'SIN_OPERADOR'}</title>
-                            <style>
-                              body { font-family: 'Inter', sans-serif; padding: 30px; color: #1e293b; line-height: 1.5; }
-                              .header { border-bottom: 2px solid #0f172a; padding-bottom: 15px; margin-bottom: 25px; }
-                              .title { font-size: 24px; font-weight: bold; margin: 0; text-transform: uppercase; color: #0f172a; }
-                              .subtitle { font-size: 14px; color: #64748b; margin-top: 5px; }
-                              .grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 15px; margin-bottom: 30px; }
-                              .info-box { border: 1px solid #e2e8f0; padding: 12px; border-radius: 6px; background-color: #f8fafc; }
-                              .info-label { font-size: 10px; font-weight: bold; color: #64748b; text-transform: uppercase; }
-                              .info-val { font-size: 14px; font-weight: 600; color: #0f172a; margin-top: 2px; }
-                              table { width: 100%; border-collapse: collapse; margin-top: 20px; }
-                              th { border-bottom: 2px solid #cbd5e1; color: #475569; font-size: 11px; text-transform: uppercase; font-weight: bold; padding: 8px 12px; text-align: left; }
-                              td { border-bottom: 1px solid #e2e8f0; padding: 10px 12px; font-size: 12px; color: #334155; }
-                              .text-right { text-align: right; }
-                              .text-center { text-align: center; }
-                              .totals { font-weight: bold; background-color: #f1f5f9; }
-                              @media print {
-                                body { padding: 0; }
-                              }
-                            </style>
-                          </head>
-                          <body>
-                            <div class="header">
-                              <div style="font-size: 14px; font-weight: 800; letter-spacing: 1px; color: #0f172a;">LATIN PRODUCTS S.A.S.</div>
-                              <div style="font-size: 10px; color: #475569; margin-bottom: 6px;">NIT: 800.225.074-3 • ACOPI - YUMBO</div>
-                              <div class="title">Gestión de Despacho Consolidado</div>
-                              <div class="subtitle">Generado el: ${new Date().toLocaleString()}</div>
-                            </div>
-
-                            <div class="grid">
-                              <div class="info-box">
-                                <div>
-                                  <span class="info-label">Estado Masivo</span>
-                                  <div class="info-val" style="color: #10b981;">🚀 ${consoEstado.toUpperCase()}</div>
-                                </div>
-                                <div style="margin-top: 10px;">
-                                  <span class="info-label">Operador Logístico</span>
-                                  <div class="info-val">🚚 ${consoCarrier || 'No especificado'}</div>
-                                </div>
-                              </div>
-                              <div class="info-box">
-                                <div style="display: grid; grid-template-columns: repeat(2, 1fr); gap: 10px;">
-                                  <div>
-                                    <span class="info-label">Conductor</span>
-                                    <div class="info-val">${consoConductor || 'No especificado'}</div>
-                                  </div>
-                                  <div>
-                                    <span class="info-label">Placa</span>
-                                    <div class="info-val">${consoPlaca || 'No especificada'}</div>
-                                  </div>
-                                </div>
-                                <div style="display: grid; grid-template-columns: repeat(2, 1fr); gap: 10px; margin-top: 10px;">
-                                  <div>
-                                    <span class="info-label">Celular</span>
-                                    <div class="info-val">${consoCelular || 'No especificado'}</div>
-                                  </div>
-                                  <div>
-                                    <span class="info-label">Hora Salida</span>
-                                    <div class="info-val">${consoHoraSalida ? new Date(consoHoraSalida).toLocaleString() : 'No especificada'}</div>
-                                  </div>
-                                </div>
-                              </div>
-                            </div>
-
-                            <div class="info-box" style="margin-bottom: 30px; border-left: 4px solid #f59e0b; background-color: #fffbeb;">
-                              <span class="info-label" style="color: #b45309;">Costo Total Vehículo (Flete Consolidado)</span>
-                              <div class="info-val" style="font-size: 20px; color: #b45309;">$${consoFlete.toLocaleString('es-CO')}</div>
-                            </div>
-
-                            <h3>Detalle de Órdenes Consolidadas</h3>
-                            <table>
-                              <thead>
-                                <tr>
-                                  <th>OC / PV</th>
-                                  <th>Cliente</th>
-                                  <th>Destino</th>
-                                  <th class="text-right">Venta ($)</th>
-                                  <th class="text-center">Cajas</th>
-                                  <th class="text-right">Peso (KG)</th>
-                                  <th>N' Factura</th>
-                                  <th>Fecha Factura</th>
-                                </tr>
-                              </thead>
-                              <tbody>
-                                ${consoOrders.map(o => `
-                                  <tr>
-                                    <td>
-                                      <strong>${o.oc || 'N/A'}</strong><br/>
-                                      <span style="font-size: 10px; color: #0284c7;">PV: ${o.pv}</span>
-                                    </td>
-                                    <td>${o.cliente}</td>
-                                    <td>${o.ciudad}</td>
-                                    <td class="text-right">$${o.venta.toLocaleString('es-CO')}</td>
-                                    <td class="text-center">${o.cajas}</td>
-                                    <td class="text-right">${o.peso.toFixed(2)}</td>
-                                    <td>${o.factura || 'Pendiente'}</td>
-                                    <td>${o.fechaFactura || 'N/A'}</td>
-                                  </tr>
-                                `).join('')}
-                                <tr class="totals">
-                                  <td colspan="3">TOTALES CONSOLIDADOS</td>
-                                  <td class="text-right">$${consoTotals.totalValue.toLocaleString('es-CO')}</td>
-                                  <td class="text-center">${consoTotals.totalBoxes} cj</td>
-                                  <td class="text-right">${consoTotals.totalWeight.toFixed(2)} KG</td>
-                                  <td colspan="2"></td>
-                                </tr>
-                              </tbody>
-                            </table>
-                          </body>
-                        </html>
-                      `;
-                      printWindow.document.write(html);
-                      printWindow.document.close();
-                      printWindow.print();
-                    }
+                    const manId = (consoManifiesto.trim() || 'MAN-CONSOL').toUpperCase();
+                    const despachadorFinal = (consoDespachadoPor.trim() || currentUser?.nombre || 'Auxiliar de Despacho').toUpperCase();
+                    const previewOrders = buildConsolidatedBatchOrders(manId, despachadorFinal);
+                    const matched = carriers.find(c => c.nombre.trim().toUpperCase() === consoCarrier.trim().toUpperCase());
+                    const totalPreviewFlete = previewOrders.reduce((s, o) => s + (Number(o.flete) || 0), 0);
+                    printManifestDocument({
+                      manifiestoId: manId,
+                      tipo: 'CONSOLIDADO',
+                      fechaSalida: consoHoraSalida ? consoHoraSalida.split('T')[0] : new Date().toISOString().split('T')[0],
+                      transportadora: consoCarrier || 'NO ASIGNADA',
+                      placa: consoPlaca || 'N/A',
+                      conductor: consoConductor || 'N/A',
+                      celular: consoCelular || '',
+                      despachadoPor: despachadorFinal,
+                      fleteTotal: totalPreviewFlete > 0 ? totalPreviewFlete : Number(consoFlete) || 0,
+                      orders: previewOrders,
+                      porcentajeFijado: matched?.porcentajeValor
+                    });
                   }}
-                  className="bg-transparent border border-[#00c8ff] hover:bg-[#00c8ff]/10 text-[#00c8ff] font-bold font-sans tracking-widest px-5 py-3 rounded-lg flex items-center gap-2 uppercase transition-all text-xs"
+                  className="bg-transparent border border-[#00c8ff] hover:bg-[#00c8ff]/10 text-[#00c8ff] font-bold font-sans tracking-widest px-5 py-3 rounded-lg flex items-center gap-2 uppercase transition-all text-xs cursor-pointer"
                 >
-                  🖨️ IMPRIMIR LOTE
+                  🖨️ IMPRIMIR MANIFIESTO
                 </button>
                 
                 <button 

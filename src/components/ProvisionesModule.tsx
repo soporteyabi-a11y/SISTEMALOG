@@ -6,13 +6,14 @@
 import React, { useState, useMemo, useEffect } from 'react';
 import { createPortal } from 'react-dom';
 import { Order, Carrier } from '../types';
-import { matchOrderSearch } from '../utils/searchHelper';
+import { matchOrderSearch, expandConsolidatedOrders, ConsolidatedGroupSummary } from '../utils/searchHelper';
+import { printManifestDocument } from '../utils/printRequest';
 import * as XLSX from 'xlsx';
 import { saveToCloud, subscribeToCloud, forceRefreshFromCloud } from '../firebaseService';
 import { 
   FileCheck, ShieldAlert, Award, FileSpreadsheet, CheckSquare, 
   MapPin, Printer, Clipboard, DollarSign, Calendar, ChevronLeft, ChevronRight, Pencil,
-  Save, FolderArchive, Trash2, Eye, BookmarkCheck, Search, RefreshCw, X, AlertTriangle
+  Save, FolderArchive, Trash2, Eye, BookmarkCheck, Search, RefreshCw, X, AlertTriangle, Link2
 } from 'lucide-react';
 
 export interface SavedProvisionRecord {
@@ -195,6 +196,7 @@ function numeroALetras(num: any): string {
 export default function ProvisionesModule({ orders, carriers = [], onUpdateOrder, onBack, initialTab }: ProvisionesModuleProps) {
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [searchTerm, setSearchTerm] = useState('');
+  const [expandConsolidados, setExpandConsolidados] = useState(true);
   
   // Custom filter dropdowns
   const [selectedMonthFilter, setSelectedMonthFilter] = useState<string>('');
@@ -504,9 +506,11 @@ export default function ProvisionesModule({ orders, carriers = [], onUpdateOrder
   };
 
   // Filtered orders for Provision checking (ONLY 'Despachado' or 'Entregado' as requested)
-  const filteredOrders = useMemo(() => {
-    // Only include orders marked as 'Despachado' or 'Entregado' (orders that already left the company to the client)
-    let result = orders.filter(o => o.estado === 'Despachado' || o.estado === 'Entregado');
+  const filteredData = useMemo(() => {
+    const dispatchedBase = orders.filter(o => o.estado === 'Despachado' || o.estado === 'Entregado');
+    let result = dispatchedBase;
+    let consolidatedGroups: ConsolidatedGroupSummary[] = [];
+    let directMatchIds = new Set<string>();
     
     // 1. Status Filter (TODOS, SIN_FP, CON_FP)
     if (selectedStatusFilter === 'SIN_FP') {
@@ -579,13 +583,21 @@ export default function ProvisionesModule({ orders, carriers = [], onUpdateOrder
       });
     }
 
-    // 4. Search Keyword Filter
+    // 4. Search Keyword Filter (expanding consolidated siblings automatically)
     if (searchTerm.trim()) {
       result = result.filter(o => matchOrderSearch(o, searchTerm));
+      if (expandConsolidados) {
+        const expandedRes = expandConsolidatedOrders(result, dispatchedBase);
+        result = expandedRes.expanded;
+        consolidatedGroups = expandedRes.groups;
+        directMatchIds = expandedRes.directMatchIds;
+      }
     }
 
-    return result;
-  }, [orders, selectedStatusFilter, selectedMonthFilter, selectedCarrierFilter, searchTerm, dateCriteriaFilter, selectedFortnightFilter]);
+    return { list: result, consolidatedGroups, directMatchIds };
+  }, [orders, selectedStatusFilter, selectedMonthFilter, selectedCarrierFilter, searchTerm, expandConsolidados, dateCriteriaFilter, selectedFortnightFilter]);
+
+  const filteredOrders = filteredData.list;
 
   // Unique list of carriers for dropdown filter (combining system carriers list and order carriers)
   const uniqueCarriers = useMemo(() => {
@@ -1331,15 +1343,26 @@ export default function ProvisionesModule({ orders, carriers = [], onUpdateOrder
         {mainTab === 'auditoria' && (
           <div className="flex flex-wrap items-center gap-2">
             {/* Buscar input */}
-          <div className="relative">
-            <input 
-              type="text" 
-              placeholder="BUSCAR..."
-              value={searchTerm}
-              onChange={e => { setSearchTerm(e.target.value); setProvisionPage(1); }}
-              className="bg-slate-950 border border-slate-800 text-[11px] font-mono font-bold text-white pl-8 pr-3 py-1.5 rounded outline-none w-36 uppercase placeholder:text-slate-550"
-            />
-            <span className="absolute left-2.5 top-1/2 -translate-y-1/2 text-slate-500 text-xs">🔍</span>
+          <div className="relative flex items-center gap-1.5">
+            <div className="relative">
+              <input 
+                type="text" 
+                placeholder="BUSCAR FAC / PV / MAN..."
+                value={searchTerm}
+                onChange={e => { setSearchTerm(e.target.value); setProvisionPage(1); }}
+                className="bg-slate-950 border border-slate-800 text-[11px] font-mono font-bold text-white pl-8 pr-3 py-1.5 rounded outline-none w-44 uppercase placeholder:text-slate-550"
+              />
+              <span className="absolute left-2.5 top-1/2 -translate-y-1/2 text-slate-500 text-xs">🔍</span>
+            </div>
+            <label className="flex items-center gap-1 text-[9.5px] font-mono text-sky-400 cursor-pointer select-none bg-slate-950 border border-slate-800 px-2 py-1.5 rounded" title="Al buscar una factura, mostrar también todas las facturas del mismo consolidado">
+              <input
+                type="checkbox"
+                checked={expandConsolidados}
+                onChange={e => setExpandConsolidados(e.target.checked)}
+                className="accent-sky-400 w-3 h-3"
+              />
+              <span>CONSOLIDADO</span>
+            </label>
           </div>
 
           {/* Meses dropdown */}
@@ -1621,6 +1644,78 @@ export default function ProvisionesModule({ orders, carriers = [], onUpdateOrder
         </div>
       )}
 
+      {/* Consolidated Trip Summary Banner on search */}
+      {searchTerm.trim() && filteredData.consolidatedGroups.length > 0 && (
+        <div className="space-y-2.5 print:hidden">
+          {filteredData.consolidatedGroups.map(group => {
+            const matchedCarrier = carriers.find(c => c.nombre.trim().toUpperCase() === group.transportadora.trim().toUpperCase());
+            return (
+              <div key={group.key} className="bg-sky-950/25 border border-sky-500/40 rounded-lg p-3.5 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+                <div className="space-y-1.5">
+                  <div className="flex flex-wrap items-center gap-2 text-xs font-mono">
+                    <span className="inline-flex items-center gap-1.5 bg-sky-500/15 border border-sky-400/40 text-sky-300 px-2 py-0.5 rounded font-black uppercase">
+                      <Link2 className="w-3.5 h-3.5" /> CONSOLIDADO {group.manifiesto}
+                    </span>
+                    <span className="text-white font-bold">🚚 {group.transportadora}</span>
+                    {group.placa && group.placa !== 'N/A' && (
+                      <span className="text-slate-300">Placa: <strong className="text-white">{group.placa}</strong></span>
+                    )}
+                    {group.despachadoPor && (
+                      <span className="text-emerald-300 bg-emerald-950/50 border border-emerald-700/40 px-2 py-0.5 rounded text-[10px]">
+                        Despachó: <strong>{group.despachadoPor}</strong>
+                      </span>
+                    )}
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5 text-[10.5px] font-mono text-slate-300">
+                    <span className="text-slate-400">Facturas amarradas ({group.orders.length}):</span>
+                    {group.orders.map(sib => (
+                      <span
+                        key={sib.id}
+                        className="bg-slate-900 border border-slate-700 text-[#00ffa3] px-2 py-0.5 rounded font-bold"
+                        title={`${sib.cliente} • PV ${sib.pv}`}
+                      >
+                        Fac {sib.factura || 'S/N'} <span className="text-yellow-400 font-normal">(PV {sib.pv})</span>
+                      </span>
+                    ))}
+                  </div>
+                </div>
+                <div className="flex flex-wrap items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const ids = group.orders.map(o => o.id);
+                      setSelectedIds(prev => Array.from(new Set([...prev, ...ids])));
+                    }}
+                    className="bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-400/40 text-emerald-300 font-mono font-bold text-[10px] px-2.5 py-1.5 rounded cursor-pointer uppercase"
+                  >
+                    + Seleccionar Todas ({group.orders.length})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => printManifestDocument({
+                      manifiestoId: group.manifiesto,
+                      tipo: 'CONSOLIDADO',
+                      fechaSalida: group.fechaSalida || new Date().toISOString().split('T')[0],
+                      transportadora: group.transportadora,
+                      placa: group.placa,
+                      conductor: group.conductor,
+                      celular: group.celular,
+                      despachadoPor: group.despachadoPor,
+                      fleteTotal: group.totalFlete,
+                      orders: group.orders,
+                      porcentajeFijado: matchedCarrier?.porcentajeValor
+                    })}
+                    className="bg-sky-500/15 hover:bg-sky-500/25 border border-sky-400/40 text-sky-300 font-mono font-bold text-[10px] px-2.5 py-1.5 rounded flex items-center gap-1 cursor-pointer uppercase"
+                  >
+                    <Printer className="w-3.5 h-3.5" /> Manifiesto
+                  </button>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
+
       {/* Redesigned table strictly matching the first screenshot columns and colors */}
       <div className="bg-hud-card border border-hud-border/50 rounded-lg overflow-hidden shadow-xl print:hidden">
         <div className="overflow-x-auto">
@@ -1672,8 +1767,13 @@ export default function ProvisionesModule({ orders, carriers = [], onUpdateOrder
                       <td className="p-4">
                         <span className="font-bold text-hud-accent text-sm block">{order.id}</span>
                         <span className="text-[10px] text-slate-400 block font-mono">
-                          FAC: {order.factura || 'S/N'}
+                          FAC: <strong className="text-[#00ffa3]">{order.factura || 'S/N'}</strong> {order.pv ? `• PV: ${order.pv}` : ''}
                         </span>
+                        {order.manifiesto && (
+                          <span className="mt-1 inline-flex items-center gap-1 text-[8.5px] text-sky-300 bg-sky-950/60 border border-sky-700/50 px-1.5 py-0.5 rounded font-bold">
+                            <Link2 className="w-2.5 h-2.5" /> {order.manifiesto}
+                          </span>
+                        )}
                       </td>
 
                       {/* Fecha Despacho */}
@@ -1682,6 +1782,11 @@ export default function ProvisionesModule({ orders, carriers = [], onUpdateOrder
                           <Calendar className="w-3.5 h-3.5 text-slate-500" />
                           <span>{order.fechaSalida || '---'}</span>
                         </div>
+                        {order.despachadoPor && (
+                          <div className="text-[9px] text-emerald-300 font-mono mt-1 truncate max-w-[140px]" title={`Despachó: ${order.despachadoPor}`}>
+                            Desp: {order.despachadoPor}
+                          </div>
+                        )}
                       </td>
 
                       {/* Cliente / Destino */}
@@ -1690,6 +1795,11 @@ export default function ProvisionesModule({ orders, carriers = [], onUpdateOrder
                         <span className="text-[10px] text-slate-400 block font-mono uppercase">
                           {order.ciudad || 'SIN SUCURSAL'}
                         </span>
+                        {order.transportadora && (
+                          <span className="text-[9.5px] text-sky-400 block font-mono uppercase truncate">
+                            🚚 {order.transportadora}
+                          </span>
+                        )}
                       </td>
 
                       {/* Costo flete */}
