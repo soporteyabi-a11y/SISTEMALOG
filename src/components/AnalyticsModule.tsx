@@ -16,7 +16,9 @@ import {
   CalendarCheck, Scale
 } from 'lucide-react';
 import BookReportReader from './BookReportReader';
-import { subscribeToCloud } from '../firebaseService';
+import AnnualBreakdownTab, { EmployeeStoreOrderRef } from './AnnualBreakdownTab';
+import { subscribeToCloud, forceRefreshFromCloud } from '../firebaseService';
+import { CLOUD_SEED_ORDERS } from '../data/pedidosCatalogSeed';
 
 interface AnalyticsModuleProps {
   orders: Order[];
@@ -111,6 +113,44 @@ export default function AnalyticsModule({ orders, carriers }: AnalyticsModulePro
     return () => {
       unsubActive();
       unsubArchived();
+    };
+  }, []);
+
+  // Load & subscribe (read-only) to internal employee store orders (Pedidos Empleados)
+  const [employeeStoreOrders, setEmployeeStoreOrders] = useState<EmployeeStoreOrderRef[]>(() => {
+    try {
+      const localBaseline = window.localStorage ? window.localStorage.getItem('latin_pedidos_local_state') : null;
+      if (localBaseline) {
+        const parsed = JSON.parse(localBaseline);
+        if (parsed && typeof parsed === 'object' && Array.isArray(parsed.orders) && parsed.orders.length > 0) {
+          return parsed.orders;
+        }
+      }
+    } catch {
+      // ignore storage access errors
+    }
+    return CLOUD_SEED_ORDERS;
+  });
+
+  useEffect(() => {
+    let active = true;
+    forceRefreshFromCloud('pedidos_empleados_state', 'orders')
+      .then(cloudOrders => {
+        if (active && Array.isArray(cloudOrders) && cloudOrders.length > 0) {
+          setEmployeeStoreOrders(cloudOrders);
+        }
+      })
+      .catch(() => {});
+
+    const unsubEmpOrders = subscribeToCloud('pedidos_empleados_state', 'orders', data => {
+      if (Array.isArray(data) && data.length > 0) {
+        setEmployeeStoreOrders(data);
+      }
+    });
+
+    return () => {
+      active = false;
+      unsubEmpOrders();
     };
   }, []);
 
@@ -299,6 +339,31 @@ export default function AnalyticsModule({ orders, carriers }: AnalyticsModulePro
       return true;
     });
   }, [orders, selectedYear, selectedMonths, specialPeriod, selectedClients, analyticCarrier]);
+
+  const filteredEmployeeStoreOrders = useMemo(() => {
+    return employeeStoreOrders.filter(eo => {
+      const parsed = parseDateParts(eo.date);
+      if (selectedYear && parsed && parsed.year !== parseInt(selectedYear, 10)) {
+        return false;
+      }
+      if (selectedMonths.length > 0 && selectedMonths.length < 12 && parsed) {
+        const monthCode = String(parsed.month).padStart(2, '0');
+        if (!selectedMonths.includes(monthCode)) {
+          return false;
+        }
+      }
+      if (specialPeriod !== 'none' && parsed) {
+        const m = parsed.month;
+        if (specialPeriod === 'S1' && (m < 1 || m > 6)) return false;
+        if (specialPeriod === 'S2' && (m < 7 || m > 12)) return false;
+        if (specialPeriod === 'Q1' && (m < 1 || m > 3)) return false;
+        if (specialPeriod === 'Q2' && (m < 4 || m > 6)) return false;
+        if (specialPeriod === 'Q3' && (m < 7 || m > 9)) return false;
+        if (specialPeriod === 'Q4' && (m < 10 || m > 12)) return false;
+      }
+      return true;
+    });
+  }, [employeeStoreOrders, selectedYear, selectedMonths, specialPeriod]);
 
   // --- COMPLEX STATISTICS COMPUTING ENGINE ---
   const stats = useMemo(() => {
@@ -1679,6 +1744,7 @@ export default function AnalyticsModule({ orders, carriers }: AnalyticsModulePro
               { id: '10_costo_log_reg', label: '12. Análisis de Gasto, Peso Despachado y Clientes por Región (Consolidado)' },
               { id: '13_pendientes_canal', label: '13. Pendientes por Canal Estratégico' },
               { id: '14_informe_ia', label: '14. Informe de Gestión Inteligente (Gemini)' },
+              { id: '15_resumen_anual', label: '15. Desglose Ejecutivo Anual (Consolidado)' },
             ].map(tab => (
               <button
                 key={tab.id}
@@ -2963,6 +3029,24 @@ export default function AnalyticsModule({ orders, carriers }: AnalyticsModulePro
                 )
               )}
             </div>
+          )}
+
+          {/* TAB 15: DESGLOSE EJECUTIVO ANUAL CONSOLIDADO */}
+          {activeReportTab === '15_resumen_anual' && (
+            <AnnualBreakdownTab
+              filteredOrders={filteredOrders}
+              employeeStoreOrders={filteredEmployeeStoreOrders}
+              selectedYear={selectedYear}
+              monthsLabel={
+                selectedMonths.length === 12
+                  ? 'Todos los meses (Ene - Dic)'
+                  : selectedMonths.length === 0
+                  ? 'Sin meses seleccionados'
+                  : MONTHS_LIST.filter(m => selectedMonths.includes(m.code))
+                      .map(m => m.name)
+                      .join(', ')
+              }
+            />
           )}
 
         </section>

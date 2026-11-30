@@ -852,3 +852,290 @@ export function printManifestDocument(data: ManifestPrintData) {
     }, 450);
   }
 }
+
+export interface AnnualPrintReportData {
+  yearLabel: string;
+  monthsLabel: string;
+  totalVentaFacturada: number;
+  totalVentaConsolidada: number;
+  pendingVentaRef: number;
+  ordersBilledCount: number;
+  totalFlete: number;
+  impactoFletePct: number;
+  totalPesoKg: number;
+  totalAnuladoValor: number;
+  totalAnuladoCount: number;
+  anuladoPctSobreBruto: number;
+  empLogVenta: number;
+  empLogCount: number;
+  empStoreTotal: number;
+  empStoreCount: number;
+  empConsolidadoTotal: number;
+  empPctSobreConsolidado: number;
+  clients: Array<{
+    name: string;
+    ordersCount: number;
+    ventaFacturada: number;
+    pctPartVenta: number;
+    flete: number;
+    pctImpactoFlete: number;
+    anuladosValor: number;
+  }>;
+  regions: Array<{
+    name: string;
+    ordersCount: number;
+    ventaFacturada: number;
+    pctPartVenta: number;
+    flete: number;
+    pctPartFlete: number;
+    pctImpactoFlete: number;
+    toneladas: number;
+  }>;
+  carriers: Array<{
+    name: string;
+    ordersCount: number;
+    ventaTransportada: number;
+    fletePagado: number;
+    pctPartFlete: number;
+    pctImpactoFlete: number;
+    costoPorKg: number;
+  }>;
+  employees: Array<{
+    name: string;
+    canal: string;
+    ordersCount: number;
+    totalVenta: number;
+    pctSobreEmp: number;
+    pctSobreConsolidado: number;
+  }>;
+  cancelled: Array<{
+    pv: string;
+    fecha: string;
+    cliente: string;
+    ciudad: string;
+    venta: number;
+    motivo: string;
+  }>;
+}
+
+export function printAnnualBreakdownReport(data: AnnualPrintReportData) {
+  const fmtCOP = (v: number) => '$' + Math.round(v || 0).toLocaleString('es-CO');
+  const fmtPct = (v: number) => (v || 0).toFixed(2) + '%';
+  const todayStr = new Date().toLocaleDateString('es-CO', { year: 'numeric', month: 'long', day: 'numeric' });
+
+  const esc = (str: string) =>
+    String(str || '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;');
+
+  const html = `<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="UTF-8" />
+<title>Desglose Ejecutivo Anual ${esc(data.yearLabel)} — LATIN PRODUCTS S.A.S.</title>
+<style>
+  @page { size: letter landscape; margin: 12mm; }
+  * { box-sizing: border-box; }
+  body { font-family: 'Segoe UI', Arial, sans-serif; color: #0f172a; margin: 0; padding: 0; font-size: 10px; line-height: 1.35; }
+  .header { display: flex; justify-content: space-between; align-items: flex-end; border-bottom: 2px solid #0f172a; padding-bottom: 8px; margin-bottom: 12px; }
+  .brand h1 { margin: 0; font-size: 15px; letter-spacing: 0.5px; text-transform: uppercase; }
+  .brand p { margin: 2px 0 0; font-size: 9px; color: #475569; }
+  .meta { text-align: right; font-size: 9px; color: #334155; }
+  .kpi-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin-bottom: 14px; }
+  .kpi-box { border: 1px solid #cbd5e1; border-radius: 6px; padding: 8px 10px; background: #f8fafc; }
+  .kpi-label { font-size: 8px; font-weight: 700; text-transform: uppercase; color: #475569; letter-spacing: 0.4px; }
+  .kpi-val { font-size: 14px; font-weight: 800; margin: 3px 0; color: #0f172a; font-variant-numeric: tabular-nums; }
+  .kpi-sub { font-size: 8.5px; color: #334155; }
+  h2 { font-size: 11px; text-transform: uppercase; letter-spacing: 0.4px; border-bottom: 1px solid #94a3b8; padding-bottom: 3px; margin: 12px 0 6px; color: #0f172a; }
+  table { width: 100%; border-collapse: collapse; margin-bottom: 10px; font-variant-numeric: tabular-nums; }
+  th, td { border: 1px solid #cbd5e1; padding: 4px 6px; text-align: left; font-size: 9px; }
+  th { background: #e2e8f0; font-weight: 700; text-transform: uppercase; font-size: 8px; }
+  .num { text-align: right; font-family: Consolas, monospace; }
+  .section-break { page-break-inside: avoid; }
+  .footer { margin-top: 10px; border-top: 1px solid #cbd5e1; padding-top: 5px; font-size: 8px; color: #64748b; text-align: center; }
+</style>
+</head>
+<body>
+  <div class="header">
+    <div class="brand">
+      <h1>LATIN PRODUCTS S.A.S. — Desglose Ejecutivo Anual (${esc(data.yearLabel)})</h1>
+      <p>Inteligencia Logística y KPI de Gestión • Período: ${esc(data.monthsLabel)}</p>
+    </div>
+    <div class="meta">
+      <div><strong>Fecha Emisión:</strong> ${esc(todayStr)}</div>
+      <div><strong>Base Venta:</strong> Facturada Real + Tienda Empleados</div>
+    </div>
+  </div>
+
+  <div class="kpi-grid">
+    <div class="kpi-box">
+      <div class="kpi-label">1. Total Venta Facturada</div>
+      <div class="kpi-val">${fmtCOP(data.totalVentaFacturada)}</div>
+      <div class="kpi-sub">${data.ordersBilledCount} órd. operativas • Consolidado c/ Tienda: ${fmtCOP(data.totalVentaConsolidada)}</div>
+    </div>
+    <div class="kpi-box">
+      <div class="kpi-label">2. Total Flete e Impacto</div>
+      <div class="kpi-val">${fmtCOP(data.totalFlete)}</div>
+      <div class="kpi-sub">Impacto s/ Venta: <strong>${fmtPct(data.impactoFletePct)}</strong> • ${(data.totalPesoKg / 1000).toFixed(2)} Ton</div>
+    </div>
+    <div class="kpi-box">
+      <div class="kpi-label">3. Lo Anulado</div>
+      <div class="kpi-val">${fmtCOP(data.totalAnuladoValor)}</div>
+      <div class="kpi-sub">${data.totalAnuladoCount} órd. anuladas (${fmtPct(data.anuladoPctSobreBruto)} s/ bruto)</div>
+    </div>
+    <div class="kpi-box">
+      <div class="kpi-label">4. Impacto Empleados (Dual)</div>
+      <div class="kpi-val">${fmtCOP(data.empConsolidadoTotal)}</div>
+      <div class="kpi-sub">Logística: ${fmtCOP(data.empLogVenta)} (${data.empLogCount}) • Tienda: ${fmtCOP(data.empStoreTotal)} (${data.empStoreCount}) • ${fmtPct(data.empPctSobreConsolidado)}</div>
+    </div>
+  </div>
+
+  <div class="section-break">
+    <h2>Impacto por Macro-Región Logística</h2>
+    <table>
+      <thead>
+        <tr>
+          <th>Región</th><th class="num">Órdenes</th><th class="num">Venta Facturada</th><th class="num">% Part. Venta</th>
+          <th class="num">Flete</th><th class="num">% Part. Flete</th><th class="num">% Impacto Flete</th><th class="num">Toneladas</th>
+        </tr>
+      </thead>
+      <tbody>
+        ${data.regions.map(r => `<tr>
+          <td><strong>${esc(r.name)}</strong></td>
+          <td class="num">${r.ordersCount}</td>
+          <td class="num">${fmtCOP(r.ventaFacturada)}</td>
+          <td class="num">${fmtPct(r.pctPartVenta)}</td>
+          <td class="num">${fmtCOP(r.flete)}</td>
+          <td class="num">${fmtPct(r.pctPartFlete)}</td>
+          <td class="num">${fmtPct(r.pctImpactoFlete)}</td>
+          <td class="num">${r.toneladas.toFixed(2)} T</td>
+        </tr>`).join('')}
+      </tbody>
+    </table>
+  </div>
+
+  <div class="section-break">
+    <h2>Impacto por Transportadora</h2>
+    <table>
+      <thead>
+        <tr>
+          <th>Transportadora</th><th class="num">Despachos</th><th class="num">Venta Transportada</th>
+          <th class="num">Flete Pagado</th><th class="num">% Part. Gasto Flete</th><th class="num">% Impacto Flete</th><th class="num">Costo / Kg</th>
+        </tr>
+      </thead>
+      <tbody>
+        ${data.carriers.map(c => `<tr>
+          <td><strong>${esc(c.name)}</strong></td>
+          <td class="num">${c.ordersCount}</td>
+          <td class="num">${fmtCOP(c.ventaTransportada)}</td>
+          <td class="num">${fmtCOP(c.fletePagado)}</td>
+          <td class="num">${fmtPct(c.pctPartFlete)}</td>
+          <td class="num">${fmtPct(c.pctImpactoFlete)}</td>
+          <td class="num">${fmtCOP(c.costoPorKg)}</td>
+        </tr>`).join('')}
+      </tbody>
+    </table>
+  </div>
+
+  <div class="section-break">
+    <h2>Impacto por Clientes (${data.clients.length})</h2>
+    <table>
+      <thead>
+        <tr>
+          <th>Cliente</th><th class="num">Órdenes</th><th class="num">Venta Facturada</th><th class="num">% Part. Venta</th>
+          <th class="num">Flete</th><th class="num">% Impacto Flete</th><th class="num">Anulado</th>
+        </tr>
+      </thead>
+      <tbody>
+        ${data.clients.slice(0, 35).map(cl => `<tr>
+          <td>${esc(cl.name)}</td>
+          <td class="num">${cl.ordersCount}</td>
+          <td class="num">${fmtCOP(cl.ventaFacturada)}</td>
+          <td class="num">${fmtPct(cl.pctPartVenta)}</td>
+          <td class="num">${fmtCOP(cl.flete)}</td>
+          <td class="num">${fmtPct(cl.pctImpactoFlete)}</td>
+          <td class="num">${fmtCOP(cl.anuladosValor)}</td>
+        </tr>`).join('')}
+      </tbody>
+    </table>
+  </div>
+
+  <div class="section-break">
+    <h2>Impacto Empleados (Logística + Tienda Interna) — Top Colaboradores</h2>
+    <table>
+      <thead>
+        <tr>
+          <th>Colaborador / Cliente Empleado</th><th>Canal</th><th class="num">Pedidos</th><th class="num">Total Venta</th>
+          <th class="num">% s/ Total Empleados</th><th class="num">% s/ Consolidado Anual</th>
+        </tr>
+      </thead>
+      <tbody>
+        ${data.employees.slice(0, 30).map(e => `<tr>
+          <td>${esc(e.name)}</td>
+          <td>${esc(e.canal)}</td>
+          <td class="num">${e.ordersCount}</td>
+          <td class="num">${fmtCOP(e.totalVenta)}</td>
+          <td class="num">${fmtPct(e.pctSobreEmp)}</td>
+          <td class="num">${fmtPct(e.pctSobreConsolidado)}</td>
+        </tr>`).join('')}
+      </tbody>
+    </table>
+  </div>
+
+  ${data.cancelled.length > 0 ? `
+  <div class="section-break">
+    <h2>Detalle de Órdenes Anuladas (${data.cancelled.length})</h2>
+    <table>
+      <thead>
+        <tr>
+          <th>PV</th><th>Fecha</th><th>Cliente</th><th>Ciudad</th><th class="num">Valor Anulado</th><th>Motivo de Anulación</th>
+        </tr>
+      </thead>
+      <tbody>
+        ${data.cancelled.map(a => `<tr>
+          <td><strong>${esc(a.pv)}</strong></td>
+          <td>${esc(a.fecha)}</td>
+          <td>${esc(a.cliente)}</td>
+          <td>${esc(a.ciudad)}</td>
+          <td class="num">${fmtCOP(a.venta)}</td>
+          <td>${esc(a.motivo || 'Sin motivo registrado')}</td>
+        </tr>`).join('')}
+      </tbody>
+    </table>
+  </div>` : ''}
+
+  <div class="footer">
+    Reporte generado por SISTEMALOG • LATIN PRODUCTS S.A.S. • Pendiente comercial por facturar (referencia): ${fmtCOP(data.pendingVentaRef)}
+  </div>
+</body>
+</html>`;
+
+  const iframe = document.createElement('iframe');
+  iframe.style.position = 'fixed';
+  iframe.style.right = '0';
+  iframe.style.bottom = '0';
+  iframe.style.width = '0';
+  iframe.style.height = '0';
+  iframe.style.border = '0';
+  document.body.appendChild(iframe);
+  const doc = iframe.contentWindow?.document || iframe.contentDocument;
+  if (doc) {
+    doc.open();
+    doc.write(html);
+    doc.close();
+    iframe.contentWindow?.focus();
+    setTimeout(() => {
+      try {
+        iframe.contentWindow?.print();
+      } catch (e) {
+        console.error('Error invoking print on annual report iframe', e);
+      }
+      setTimeout(() => {
+        if (document.body.contains(iframe)) {
+          document.body.removeChild(iframe);
+        }
+      }, 3000);
+    }, 450);
+  }
+}
