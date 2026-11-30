@@ -16,7 +16,7 @@ import {
   CalendarCheck, Scale
 } from 'lucide-react';
 import BookReportReader from './BookReportReader';
-import AnnualBreakdownTab, { EmployeeStoreOrderRef } from './AnnualBreakdownTab';
+import AnnualSummaryModule, { EmployeeStoreOrderRef } from './AnnualSummaryModule';
 import { subscribeToCloud, forceRefreshFromCloud } from '../firebaseService';
 import { CLOUD_SEED_ORDERS } from '../data/pedidosCatalogSeed';
 
@@ -35,6 +35,7 @@ interface StoredCitaRef {
 
 export default function AnalyticsModule({ orders, carriers }: AnalyticsModuleProps) {
   // --- STATE FOR FILTERS AND SELECTIONS ---
+  const [dashboardViewMode, setDashboardViewMode] = useState<'operativo' | 'anual'>('operativo');
   const [selectedYear, setSelectedYear] = useState('2026');
   
   // Custom multi-select for Months (defaults to all months)
@@ -339,31 +340,6 @@ export default function AnalyticsModule({ orders, carriers }: AnalyticsModulePro
       return true;
     });
   }, [orders, selectedYear, selectedMonths, specialPeriod, selectedClients, analyticCarrier]);
-
-  const filteredEmployeeStoreOrders = useMemo(() => {
-    return employeeStoreOrders.filter(eo => {
-      const parsed = parseDateParts(eo.date);
-      if (selectedYear && parsed && parsed.year !== parseInt(selectedYear, 10)) {
-        return false;
-      }
-      if (selectedMonths.length > 0 && selectedMonths.length < 12 && parsed) {
-        const monthCode = String(parsed.month).padStart(2, '0');
-        if (!selectedMonths.includes(monthCode)) {
-          return false;
-        }
-      }
-      if (specialPeriod !== 'none' && parsed) {
-        const m = parsed.month;
-        if (specialPeriod === 'S1' && (m < 1 || m > 6)) return false;
-        if (specialPeriod === 'S2' && (m < 7 || m > 12)) return false;
-        if (specialPeriod === 'Q1' && (m < 1 || m > 3)) return false;
-        if (specialPeriod === 'Q2' && (m < 4 || m > 6)) return false;
-        if (specialPeriod === 'Q3' && (m < 7 || m > 9)) return false;
-        if (specialPeriod === 'Q4' && (m < 10 || m > 12)) return false;
-      }
-      return true;
-    });
-  }, [employeeStoreOrders, selectedYear, selectedMonths, specialPeriod]);
 
   // --- COMPLEX STATISTICS COMPUTING ENGINE ---
   const stats = useMemo(() => {
@@ -1223,8 +1199,43 @@ export default function AnalyticsModule({ orders, carriers }: AnalyticsModulePro
           </h2>
           <p className="text-xs text-slate-400">Canalizaciones de carga, devoluciones de fletes y optimización de fletarios</p>
         </div>
+
+        <div className="inline-flex items-center bg-slate-950/90 border border-slate-800 rounded-lg p-1 self-start md:self-auto">
+          <button
+            type="button"
+            onClick={() => setDashboardViewMode('operativo')}
+            className={`px-3 py-1.5 rounded-md text-xs font-mono font-bold transition cursor-pointer flex items-center gap-1.5 ${
+              dashboardViewMode === 'operativo'
+                ? 'bg-hud-accent text-slate-950 shadow-sm'
+                : 'text-slate-400 hover:text-white'
+            }`}
+          >
+            <BarChart2 className="w-3.5 h-3.5" />
+            Análisis Operativo
+          </button>
+          <button
+            type="button"
+            onClick={() => setDashboardViewMode('anual')}
+            className={`px-3 py-1.5 rounded-md text-xs font-mono font-bold transition cursor-pointer flex items-center gap-1.5 ${
+              dashboardViewMode === 'anual'
+                ? 'bg-emerald-400 text-slate-950 shadow-sm'
+                : 'text-slate-400 hover:text-white'
+            }`}
+          >
+            <Calendar className="w-3.5 h-3.5" />
+            Resumen Anual Completo
+          </button>
+        </div>
       </div>
 
+      {dashboardViewMode === 'anual' ? (
+        <AnnualSummaryModule
+          orders={orders}
+          employeeStoreOrders={employeeStoreOrders}
+          initialYear={selectedYear || '2026'}
+        />
+      ) : (
+        <>
       {/* 2. ADVANCED FILTERS PANEL (As requested and shown in image) */}
       <div className="bg-hud-card border-x-2 border-l-hud-accent border-r-slate-800/20 bg-slate-900/10 border-y border-hud-border/40 rounded-xl p-5 shadow-lg relative">
         <div className="text-[10px] text-hud-accent font-semibold font-mono tracking-widest uppercase mb-3 flex items-center gap-1">
@@ -1744,12 +1755,18 @@ export default function AnalyticsModule({ orders, carriers }: AnalyticsModulePro
               { id: '10_costo_log_reg', label: '12. Análisis de Gasto, Peso Despachado y Clientes por Región (Consolidado)' },
               { id: '13_pendientes_canal', label: '13. Pendientes por Canal Estratégico' },
               { id: '14_informe_ia', label: '14. Informe de Gestión Inteligente (Gemini)' },
-              { id: '15_resumen_anual', label: '15. Desglose Ejecutivo Anual (Consolidado)' },
+              { id: '15_resumen_anual', label: '15. Resumen Anual Completo (Consolidado)' },
             ].map(tab => (
               <button
                 key={tab.id}
                 type="button"
-                onClick={() => setActiveReportTab(tab.id)}
+                onClick={() => {
+                  if (tab.id === '15_resumen_anual') {
+                    setDashboardViewMode('anual');
+                  } else {
+                    setActiveReportTab(tab.id);
+                  }
+                }}
                 className={`w-full text-left font-mono font-semibold text-xs rounded-lg p-2.5 transition flex items-center justify-between cursor-pointer ${
                   activeReportTab === tab.id 
                     ? 'bg-hud-accent/15 border-l-2 border-hud-accent text-hud-accent' 
@@ -3031,27 +3048,11 @@ export default function AnalyticsModule({ orders, carriers }: AnalyticsModulePro
             </div>
           )}
 
-          {/* TAB 15: DESGLOSE EJECUTIVO ANUAL CONSOLIDADO */}
-          {activeReportTab === '15_resumen_anual' && (
-            <AnnualBreakdownTab
-              filteredOrders={filteredOrders}
-              employeeStoreOrders={filteredEmployeeStoreOrders}
-              selectedYear={selectedYear}
-              monthsLabel={
-                selectedMonths.length === 12
-                  ? 'Todos los meses (Ene - Dic)'
-                  : selectedMonths.length === 0
-                  ? 'Sin meses seleccionados'
-                  : MONTHS_LIST.filter(m => selectedMonths.includes(m.code))
-                      .map(m => m.name)
-                      .join(', ')
-              }
-            />
-          )}
-
         </section>
 
       </div>
+        </>
+      )}
 
     </div>
   );
