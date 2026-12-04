@@ -464,7 +464,178 @@ export async function testSupabaseConnection(): Promise<{
 }
 
 /**
- * Unified Cloud Key Writer: Persists any module state (collectionName/docId) into Supabase app_sync_state.
+ * Critical state keys protected by automatic pre-drop & hourly rolling backups in Supabase.
+ */
+const PROTECTED_BACKUP_MODULES: Record<string, { label: string; moduleTag: string }> = {
+  'pedidos_empleados_state/orders': { label: 'Pedidos Empleados (Tienda)', moduleTag: 'pedidos_orders' },
+  'pedidos_empleados_state/products': { label: 'Catálogo Tienda Empleados', moduleTag: 'pedidos_products' },
+  'app_state/orders': { label: 'Fletes y Despachos (Logística)', moduleTag: 'fletes_orders' },
+  'provisiones_state/saved_vouchers': { label: 'Provisiones (Comprobantes)', moduleTag: 'provisiones' },
+  'horas_extras_state/records': { label: 'Horas Extras (Registros)', moduleTag: 'horas_records' },
+  'citas_state/appointments': { label: 'Citas y Agenda', moduleTag: 'citas' },
+  'app_state/novedades': { label: 'Novedades Logísticas', moduleTag: 'novedades' },
+  'app_state/customers': { label: 'Clientes Maestros', moduleTag: 'customers' },
+  'app_state/carriers': { label: 'Transportadoras', moduleTag: 'carriers' },
+  'liq_state/historial': { label: 'Historial Liquidador', moduleTag: 'liq_historial' }
+};
+
+export interface AutoBackupEntry {
+  snapshotKey: string;
+  sourceKey: string;
+  moduleLabel: string;
+  moduleTag: string;
+  reason: 'HOURLY' | 'DAILY' | 'PRE_SHRINK' | 'MANUAL_FULL';
+  recordCount: number;
+  previousCount?: number;
+  createdAt: string;
+  createdBy: string;
+}
+
+const BACKUP_MANIFEST_KEY = 'backup_auto/manifest';
+const MAX_AUTO_BACKUPS = 40;
+const recordedHourBuckets = new Set<string>();
+const lastSnapshotAtByKey = new Map<string, number>();
+
+function getColombiaDateHourParts(): { dateStr: string; hourStr: string } {
+  try {
+    const parts = new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'America/Bogota',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      hour12: false
+    }).formatToParts(new Date());
+    const map: Record<string, string> = {};
+    parts.forEach(p => { map[p.type] = p.value; });
+    const h = map.hour === '24' ? '00' : (map.hour || '00');
+    return { dateStr: `${map.year}-${map.month}-${map.day}`, hourStr: h };
+  } catch {
+    const iso = new Date().toISOString();
+    return { dateStr: iso.slice(0, 10), hourStr: iso.slice(11, 13) };
+  }
+}
+
+async function appendBackupManifestEntry(entry: AutoBackupEntry, userEmail: string): Promise<void> {
+  try {
+    const { data: row } = await supabase
+      .from('app_sync_state')
+      .select('data')
+      .eq('key', BACKUP_MANIFEST_KEY)
+      .maybeSingle();
+
+    const current: AutoBackupEntry[] = Array.isArray(row?.data) ? row.data : [];
+    const filtered = current.filter(item => item && item.snapshotKey !== entry.snapshotKey);
+    const updated = [entry, ...filtered].slice(0, MAX_AUTO_BACKUPS);
+    const pruned = current
+      .filter(item => item && !updated.some(u => u.snapshotKey === item.snapshotKey))
+      .map(item => item.snapshotKey)
+      .filter(k => typeof k === 'string' && k.startsWith('backup_auto/') && k !== BACKUP_MANIFEST_KEY);
+
+    await supabase.from('app_sync_state').upsert({
+      key: BACKUP_MANIFEST_KEY,
+      data: updated,
+      updated_by: userEmail,
+      updated_at: new Date().toISOString()
+    }, { onConflict: 'key' });
+
+    if (pruned.length > 0) {
+      await supabase.from('app_sync_state').delete().in('key', pruned.slice(0, 20));
+    }
+  } catch {}
+}
+
+async function protectAndSnapshotBeforeWrite(
+  key: string,
+  newData: any,
+  userEmail: string
+): Promise<void> {
+  if (!key || key.startsWith('backup_auto/')) return;
+  const meta = PROTECTED_BACKUP_MODULES[key];
+  if (!meta) return;
+
+  try {
+    const { dateStr, hourStr } = getColombiaDateHourParts();
+    const hourSnapshotKey = `backup_auto/${meta.moduleTag}_${dateStr}_H${hourStr}`.slice(0, 128);
+    const now = Date.now();
+    const lastSnapTs = lastSnapshotAtByKey.get(key) || 0;
+    const isHourNew = !recordedHourBuckets.has(hourSnapshotKey);
+    const isArrayWrite = Array.isArray(newData);
+
+    // 1. Check previous cloud state to detect unexpected record drops (shrinkage protection)
+    if (isArrayWrite) {
+      const { data: prevRow } = await supabase
+        .from('app_sync_state')
+        .select('data')
+        .eq('key', key)
+        .maybeSingle();
+
+      const prevData = prevRow?.data;
+      if (Array.isArray(prevData) && prevData.length > 0 && newData.length < prevData.length) {
+        const preKey = `backup_auto/pre_${meta.moduleTag}_${now}`.slice(0, 128);
+        await supabase.from('app_sync_state').upsert({
+          key: preKey,
+          data: prevData,
+          updated_by: userEmail,
+          updated_at: new Date().toISOString()
+        }, { onConflict: 'key' });
+
+        await appendBackupManifestEntry({
+          snapshotKey: preKey,
+          sourceKey: key,
+          moduleLabel: meta.label,
+          moduleTag: meta.moduleTag,
+          reason: 'PRE_SHRINK',
+          recordCount: prevData.length,
+          previousCount: newData.length,
+          createdAt: new Date().toISOString(),
+          createdBy: userEmail
+        }, userEmail);
+
+        await syncAuditLogToSupabase({
+          id: `log_pre_${meta.moduleTag}_${now}`,
+          recordId: key,
+          eventType: 'AUTO_BACKUP_PRE_SHRINK',
+          sourceModule: meta.label,
+          targetModule: 'backup_auto',
+          status: 'PROTECTED',
+          message: `Respaldo preventivo automático guardado (${prevData.length} -> ${newData.length} registros)`,
+          details: { preKey, before: prevData.length, after: newData.length, userEmail }
+        });
+      }
+    }
+
+    // 2. Save rolling hourly cloud checkpoint (at most once per hour bucket per session or every 20 min)
+    if (isHourNew || now - lastSnapTs > 20 * 60 * 1000) {
+      recordedHourBuckets.add(hourSnapshotKey);
+      lastSnapshotAtByKey.set(key, now);
+
+      await supabase.from('app_sync_state').upsert({
+        key: hourSnapshotKey,
+        data: newData,
+        updated_by: userEmail,
+        updated_at: new Date().toISOString()
+      }, { onConflict: 'key' });
+
+      await appendBackupManifestEntry({
+        snapshotKey: hourSnapshotKey,
+        sourceKey: key,
+        moduleLabel: meta.label,
+        moduleTag: meta.moduleTag,
+        reason: 'HOURLY',
+        recordCount: Array.isArray(newData) ? newData.length : 1,
+        createdAt: new Date().toISOString(),
+        createdBy: userEmail
+      }, userEmail);
+    }
+  } catch (err) {
+    console.warn(`[AutoBackup] Non-blocking snapshot warning for ${key}:`, err);
+  }
+}
+
+/**
+ * Unified Cloud Key Writer: Persists any module state (collectionName/docId) into Supabase app_sync_state
+ * with automatic pre-shrink & hourly rolling cloud snapshots.
  */
 export async function syncCloudKeyToSupabase(
   collectionName: string,
@@ -474,6 +645,8 @@ export async function syncCloudKeyToSupabase(
 ): Promise<boolean> {
   const key = `${collectionName}/${docId}`;
   try {
+    await protectAndSnapshotBeforeWrite(key, data, userEmail);
+
     const { error } = await supabase
       .from('app_sync_state')
       .upsert({
@@ -1023,6 +1196,150 @@ export async function deletePedidoEmpleadoFromSupabase(orderId: string): Promise
     return true;
   } catch {
     return false;
+  }
+}
+
+/**
+ * Relational Backfill: Ensures all orders in pedidos_empleados_state/orders exist row-by-row in pedidos_empleados_orders.
+ */
+export async function backfillPedidosEmpleadosOrdersTable(orders: any[]): Promise<number> {
+  if (!Array.isArray(orders) || orders.length === 0) return 0;
+  try {
+    const mapped = orders
+      .filter(o => o && o.id)
+      .map((o: any) => ({
+        id: String(o.id),
+        employee: o.employee || o.nombreEmpleado || '',
+        cedula: o.cedula || '',
+        date_str: o.date || o.fecha || '',
+        subtotal: Number(o.subtotal) || 0,
+        iva: Number(o.iva) || 0,
+        total: Number(o.total) || 0,
+        items: Array.isArray(o.items) ? o.items : [],
+        data: o,
+        updated_at: new Date().toISOString()
+      }));
+
+    let synced = 0;
+    for (let i = 0; i < mapped.length; i += 25) {
+      const batch = mapped.slice(i, i + 25);
+      const { error } = await supabase.from('pedidos_empleados_orders').upsert(batch, { onConflict: 'id' });
+      if (!error) synced += batch.length;
+    }
+    return synced;
+  } catch {
+    return 0;
+  }
+}
+
+/**
+ * Lists automatic cloud backup snapshots stored in Supabase app_sync_state.
+ */
+export async function listAutomaticBackups(): Promise<AutoBackupEntry[]> {
+  try {
+    const { data, error } = await supabase
+      .from('app_sync_state')
+      .select('data')
+      .eq('key', BACKUP_MANIFEST_KEY)
+      .maybeSingle();
+
+    if (error || !data || !Array.isArray(data.data)) return [];
+    return data.data;
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Fetches the stored JSON payload for an automatic cloud backup snapshot.
+ */
+export async function fetchAutomaticBackupSnapshot(snapshotKey: string): Promise<any | null> {
+  if (!snapshotKey || !snapshotKey.startsWith('backup_auto/')) return null;
+  try {
+    const { data, error } = await supabase
+      .from('app_sync_state')
+      .select('data')
+      .eq('key', snapshotKey)
+      .maybeSingle();
+
+    if (error || !data) return null;
+    return data.data ?? null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Creates a full multi-module cloud checkpoint (manual or daily automatic) inside app_sync_state.
+ */
+export async function createFullSystemCloudBackup(
+  userEmail: string = 'soporteyabi@gmail.com',
+  reason: 'DAILY' | 'MANUAL_FULL' = 'MANUAL_FULL'
+): Promise<{ ok: boolean; count: number; snapshotKey?: string; error?: string }> {
+  try {
+    const { dateStr } = getColombiaDateHourParts();
+    const snapshotKey = reason === 'DAILY'
+      ? `backup_auto/full_daily_${dateStr}`.slice(0, 128)
+      : `backup_auto/full_manual_${Date.now()}`.slice(0, 128);
+
+    if (reason === 'DAILY') {
+      const { data: existingDaily } = await supabase
+        .from('app_sync_state')
+        .select('key')
+        .eq('key', snapshotKey)
+        .maybeSingle();
+      if (existingDaily?.key) {
+        return { ok: true, count: 0, snapshotKey };
+      }
+    }
+
+    const sourceKeys = Object.keys(PROTECTED_BACKUP_MODULES);
+    const { data: rows, error } = await supabase
+      .from('app_sync_state')
+      .select('key, data, updated_at')
+      .in('key', sourceKeys);
+
+    if (error) throw new Error(error.message);
+
+    const bundle: Record<string, any> = {};
+    let totalRecords = 0;
+    for (const r of rows || []) {
+      bundle[r.key] = r.data;
+      if (Array.isArray(r.data)) totalRecords += r.data.length;
+      else if (r.data) totalRecords += 1;
+    }
+
+    const payload = {
+      version: '2.0',
+      createdAt: new Date().toISOString(),
+      createdBy: userEmail,
+      reason,
+      modules: bundle
+    };
+
+    const { error: saveErr } = await supabase.from('app_sync_state').upsert({
+      key: snapshotKey,
+      data: payload,
+      updated_by: userEmail,
+      updated_at: new Date().toISOString()
+    }, { onConflict: 'key' });
+
+    if (saveErr) throw new Error(saveErr.message);
+
+    await appendBackupManifestEntry({
+      snapshotKey,
+      sourceKey: 'FULL_SYSTEM',
+      moduleLabel: reason === 'DAILY' ? 'Respaldo Diario Completo (Todos los Módulos)' : 'Respaldo Manual Completo',
+      moduleTag: 'full_system',
+      reason,
+      recordCount: totalRecords,
+      createdAt: new Date().toISOString(),
+      createdBy: userEmail
+    }, userEmail);
+
+    return { ok: true, count: totalRecords, snapshotKey };
+  } catch (err: any) {
+    return { ok: false, count: 0, error: err?.message || String(err) };
   }
 }
 

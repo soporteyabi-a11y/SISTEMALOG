@@ -466,16 +466,38 @@ export default function HorasModule({ currentUser }: { currentUser?: AppUser | n
       }
     };
 
-    // Establish live real-time Firestore subscriptions
+    const syncFromCloudFresh = () => {
+      Promise.all([
+        forceRefreshFromCloud('horas_extras_state', 'records'),
+        forceRefreshFromCloud('horas_extras_state', 'deleted_records')
+      ]).then(([cloudRecs, cloudDel]) => {
+        if (cloudDel && typeof cloudDel === 'object') {
+          deletedRecordsRef.current = { ...deletedRecordsRef.current, ...cloudDel };
+          try { localStorage.setItem('latin_overtime_deleted', JSON.stringify(deletedRecordsRef.current)); } catch {}
+        }
+        if (Array.isArray(cloudRecs) && cloudRecs.length > 0) {
+          const del = deletedRecordsRef.current;
+          const repaired = repairOvertimeRecords(cloudRecs).filter(r => r && !del[String(r.id)]);
+          const raw = JSON.stringify(repaired);
+          lastSavedRecords.current = raw;
+          setRecords(repaired);
+          updateLocal('records', repaired);
+        }
+      }).catch(() => {});
+    };
+
+    syncFromCloudFresh();
+
+    // Establish live real-time Supabase subscriptions
     const unsubRecords = subscribeToCloud('horas_extras_state', 'records', (data) => {
       if (Array.isArray(data) && data.length > 0) {
-        const repaired = repairOvertimeRecords(data);
+        const del = deletedRecordsRef.current;
+        const repaired = repairOvertimeRecords(data).filter(r => r && !del[String(r.id)]);
         const raw = JSON.stringify(repaired);
         lastSavedRecords.current = raw;
         setRecords(repaired);
         updateLocal('records', repaired);
       } else if (!data || (Array.isArray(data) && data.length === 0)) {
-        // Auto-seed Firestore if missing or empty
         saveToCloud('horas_extras_state', 'records', SEED_OVERTIME_RECORDS);
       }
       checkAllLoaded();
@@ -488,7 +510,6 @@ export default function HorasModule({ currentUser }: { currentUser?: AppUser | n
         setWorkers(data);
         updateLocal('workers', data);
       } else if (!data || (Array.isArray(data) && data.length === 0)) {
-        // Auto-seed workers in Firestore if missing or empty
         saveToCloud('horas_extras_state', 'workers', SEED_WORKERS);
       }
       checkAllLoaded();
@@ -515,12 +536,22 @@ export default function HorasModule({ currentUser }: { currentUser?: AppUser | n
       checkAllLoaded();
     });
 
+    let lastFocus = Date.now();
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible' && Date.now() - lastFocus > 60000) {
+        lastFocus = Date.now();
+        syncFromCloudFresh();
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisibility);
+
     // Fallback if subscription never fires or stays idle
     const timer = setTimeout(() => {
       setSyncStatus((current) => current === 'loading' ? 'synced' : current);
     }, 4000);
 
     return () => {
+      document.removeEventListener('visibilitychange', handleVisibility);
       unsubRecords();
       unsubWorkers();
       unsubConfig();
@@ -528,7 +559,17 @@ export default function HorasModule({ currentUser }: { currentUser?: AppUser | n
     };
   }, []);
 
-  // Sync to local helper helper
+  const cloudRecordsSaveChainRef = useRef<Promise<void>>(Promise.resolve());
+  const deletedRecordsRef = useRef<Record<string, string>>((() => {
+    try {
+      const raw = localStorage.getItem('latin_overtime_deleted');
+      return raw ? JSON.parse(raw) : {};
+    } catch {
+      return {};
+    }
+  })());
+
+  // Sync to local helper
   const updateLocal = (key: 'records' | 'workers' | 'config', value: any) => {
     const current = localStorage.getItem('latin_overtime_state');
     let baseObj: any = { records: SEED_OVERTIME_RECORDS, workers: SEED_WORKERS, config: DEFAULT_CONFIG };
@@ -541,16 +582,73 @@ export default function HorasModule({ currentUser }: { currentUser?: AppUser | n
     localStorage.setItem('latin_overtime_state', JSON.stringify(baseObj));
   };
 
-  // Safe action-based persistence wrappers (NO auto-running useEffect)
-  const saveRecords = (updatedRecords: OvertimeRecord[]) => {
+  // Safe action-based persistence wrappers with serialized read-merge-write
+  const saveRecords = (
+    updatedRecords: OvertimeRecord[],
+    options?: { touchedIds?: number[]; deletedId?: number }
+  ) => {
     setRecords(updatedRecords);
     lastSavedRecords.current = JSON.stringify(updatedRecords);
     updateLocal('records', updatedRecords);
     setSyncStatus('saving');
-    saveToCloud('horas_extras_state', 'records', updatedRecords).then(success => {
-      setSyncStatus(success ? 'synced' : 'error');
-      if (!success) setSyncError('Error de sincronización con la nube');
-    });
+
+    const deletedId = options?.deletedId;
+    const touchedIds = new Set((options?.touchedIds || []).map(String));
+    if (deletedId !== undefined) {
+      deletedRecordsRef.current = { ...deletedRecordsRef.current, [String(deletedId)]: new Date().toISOString() };
+      try { localStorage.setItem('latin_overtime_deleted', JSON.stringify(deletedRecordsRef.current)); } catch {}
+    }
+
+    cloudRecordsSaveChainRef.current = cloudRecordsSaveChainRef.current
+      .then(async () => {
+        const [cloudRecsRaw, cloudDelRaw] = await Promise.all([
+          forceRefreshFromCloud('horas_extras_state', 'records'),
+          forceRefreshFromCloud('horas_extras_state', 'deleted_records')
+        ]);
+
+        const mergedDel: Record<string, string> = {
+          ...(cloudDelRaw && typeof cloudDelRaw === 'object' ? cloudDelRaw : {}),
+          ...deletedRecordsRef.current
+        };
+        if (deletedId !== undefined) {
+          mergedDel[String(deletedId)] = new Date().toISOString();
+          await saveToCloud('horas_extras_state', 'deleted_records', mergedDel, 'soporteyabi@gmail.com', true);
+        }
+        deletedRecordsRef.current = mergedDel;
+        try { localStorage.setItem('latin_overtime_deleted', JSON.stringify(mergedDel)); } catch {}
+
+        const map = new Map<string, OvertimeRecord>();
+        if (Array.isArray(cloudRecsRaw)) {
+          repairOvertimeRecords(cloudRecsRaw).forEach(r => {
+            if (r && r.id !== undefined && !mergedDel[String(r.id)]) {
+              map.set(String(r.id), r);
+            }
+          });
+        }
+
+        updatedRecords.forEach(lr => {
+          if (!lr || lr.id === undefined || mergedDel[String(lr.id)]) return;
+          const sid = String(lr.id);
+          if (touchedIds.size > 0) {
+            if (touchedIds.has(sid) || !map.has(sid)) map.set(sid, lr);
+          } else {
+            map.set(sid, lr);
+          }
+        });
+
+        const mergedFinal = Array.from(map.values());
+        lastSavedRecords.current = JSON.stringify(mergedFinal);
+        setRecords(mergedFinal);
+        updateLocal('records', mergedFinal);
+
+        const success = await saveToCloud('horas_extras_state', 'records', mergedFinal, 'soporteyabi@gmail.com', true);
+        setSyncStatus(success ? 'synced' : 'error');
+        if (!success) setSyncError('Error de sincronización con la nube');
+      })
+      .catch(() => {
+        setSyncStatus('error');
+        setSyncError('Error de sincronización con la nube');
+      });
   };
 
   const saveWorkers = (updatedWorkers: Worker[]) => {
@@ -807,7 +905,10 @@ export default function HorasModule({ currentUser }: { currentUser?: AppUser | n
       triggerToast('Registro guardado exitosamente con sello de autor', 'success');
     }
 
-    saveRecords(updatedRecords);
+    const touchedTargetId = editingRecordId !== null
+      ? editingRecordId
+      : updatedRecords[updatedRecords.length - 1]?.id;
+    saveRecords(updatedRecords, touchedTargetId !== undefined ? { touchedIds: [touchedTargetId] } : undefined);
     if (savedDate) {
       setFilterWeekDate(savedDate);
     }
@@ -839,7 +940,7 @@ export default function HorasModule({ currentUser }: { currentUser?: AppUser | n
   const handleDeleteRecord = (id: number) => {
     if (window.confirm('¿Desea borrar este registro de horas extras permanentemente?')) {
       const remaining = records.filter(r => r.id !== id);
-      saveRecords(remaining);
+      saveRecords(remaining, { deletedId: id });
       triggerToast('Registro eliminado exitosamente', 'success');
     }
   };
@@ -1167,7 +1268,7 @@ export default function HorasModule({ currentUser }: { currentUser?: AppUser | n
       return r;
     });
 
-    saveRecords(updated);
+    saveRecords(updated, { touchedIds: Array.from(pendingIds) });
     triggerToast(
       `✅ Corte liquidado: ${pendingRecords.length} turnos (${pendingRecords.reduce((a, b) => a + b.netas, 0).toFixed(2)}h) amarrados como PAGADOS. No volverán a sumarse a saldos pendientes.`,
       'success'
@@ -1197,7 +1298,7 @@ export default function HorasModule({ currentUser }: { currentUser?: AppUser | n
       return r;
     });
 
-    saveRecords(updated);
+    saveRecords(updated, { touchedIds: Array.from(paidIds) });
     triggerToast(`🔓 Corte reabierto: ${paidRecords.length} turnos desmarcados para corrección`, 'info');
   };
 
@@ -1217,7 +1318,7 @@ export default function HorasModule({ currentUser }: { currentUser?: AppUser | n
       return r;
     });
 
-    saveRecords(updated);
+    saveRecords(updated, { touchedIds: [id] });
     setPaymentPromptRecord(null);
     triggerToast(
       markPaid

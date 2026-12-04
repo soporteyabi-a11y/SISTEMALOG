@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useState, useMemo, useEffect } from 'react';
+import React, { useState, useMemo, useEffect, useRef } from 'react';
 import { createPortal } from 'react-dom';
 import { Order, Carrier } from '../types';
 import { matchOrderSearch, expandConsolidatedOrders, ConsolidatedGroupSummary } from '../utils/searchHelper';
@@ -283,54 +283,158 @@ export default function ProvisionesModule({ orders, carriers = [], onUpdateOrder
     });
   }, [savedProvisionRecords, historySearchTerm, historyCarrierFilter]);
 
-  // Real-time synchronization and fast cloud fetch with Cloud Firestore
+  // Real-time synchronization and fast cloud fetch
   const [isReloadingCloud, setIsReloadingCloud] = useState(false);
+  const saveVouchersCloudChainRef = useRef<Promise<void>>(Promise.resolve());
+  const deletedVouchersRef = useRef<Record<string, string>>((() => {
+    try {
+      const raw = localStorage.getItem('prov_deleted_vouchers');
+      return raw ? JSON.parse(raw) : {};
+    } catch {
+      return {};
+    }
+  })());
+
+  const persistSavedVouchersMerged = (
+    localList: SavedProvisionRecord[],
+    options?: { touchedRecord?: SavedProvisionRecord; deletedId?: string }
+  ) => {
+    const cleanLocal = localList.filter(r => r && r.id && !deletedVouchersRef.current[r.id]);
+    setSavedProvisionRecords(cleanLocal);
+    try {
+      localStorage.setItem('prov_saved_vouchers', JSON.stringify(cleanLocal));
+    } catch (e) {
+      console.error("Error saving local prov_saved_vouchers", e);
+    }
+
+    const touchedRecord = options?.touchedRecord;
+    const deletedId = options?.deletedId;
+    if (deletedId) {
+      deletedVouchersRef.current = { ...deletedVouchersRef.current, [deletedId]: new Date().toISOString() };
+      try { localStorage.setItem('prov_deleted_vouchers', JSON.stringify(deletedVouchersRef.current)); } catch {}
+    }
+
+    saveVouchersCloudChainRef.current = saveVouchersCloudChainRef.current
+      .then(async () => {
+        const [cloudVouchers, cloudDel] = await Promise.all([
+          forceRefreshFromCloud('provisiones_state', 'saved_vouchers'),
+          forceRefreshFromCloud('provisiones_state', 'deleted_vouchers')
+        ]);
+
+        const mergedDel: Record<string, string> = {
+          ...(cloudDel && typeof cloudDel === 'object' ? cloudDel : {}),
+          ...deletedVouchersRef.current
+        };
+        if (deletedId) {
+          mergedDel[deletedId] = new Date().toISOString();
+          await saveToCloud('provisiones_state', 'deleted_vouchers', mergedDel, 'soporteyabi@gmail.com', true);
+        }
+        deletedVouchersRef.current = mergedDel;
+        try { localStorage.setItem('prov_deleted_vouchers', JSON.stringify(mergedDel)); } catch {}
+
+        const map = new Map<string, SavedProvisionRecord>();
+        if (Array.isArray(cloudVouchers)) {
+          cloudVouchers.forEach((r: any) => {
+            if (r && r.id && !mergedDel[r.id]) {
+              map.set(r.id, sanitizeSavedProvisionRecord(r));
+            }
+          });
+        }
+        if (touchedRecord && touchedRecord.id && !mergedDel[touchedRecord.id]) {
+          map.set(touchedRecord.id, sanitizeSavedProvisionRecord(touchedRecord));
+        } else if (!deletedId) {
+          cleanLocal.forEach(r => {
+            if (r && r.id && !mergedDel[r.id] && !map.has(r.id)) {
+              map.set(r.id, sanitizeSavedProvisionRecord(r));
+            }
+          });
+        }
+
+        const finalMerged = Array.from(map.values()).sort((a, b) => getRecordTimestamp(b) - getRecordTimestamp(a));
+        setSavedProvisionRecords(finalMerged);
+        try { localStorage.setItem('prov_saved_vouchers', JSON.stringify(finalMerged)); } catch {}
+        await saveToCloud('provisiones_state', 'saved_vouchers', finalMerged, 'soporteyabi@gmail.com', true);
+      })
+      .catch(err => console.warn('[ProvisionesModule] Cloud merge error:', err));
+  };
 
   useEffect(() => {
-    // 1. Immediate fast REST fetch to guarantee all saved vouchers load without websocket delay
-    forceRefreshFromCloud('provisiones_state', 'saved_vouchers').then(cloudVouchers => {
-      if (Array.isArray(cloudVouchers) && cloudVouchers.length > 0) {
-        setSavedProvisionRecords(prev => {
-          const map = new Map<string, SavedProvisionRecord>();
-          prev.forEach(r => { if (r && r.id) map.set(r.id, sanitizeSavedProvisionRecord(r)); });
-          cloudVouchers.forEach((r: any) => { if (r && r.id) map.set(r.id, sanitizeSavedProvisionRecord(r)); });
-          const merged = Array.from(map.values()).sort((a, b) => getRecordTimestamp(b) - getRecordTimestamp(a));
-          try {
-            localStorage.setItem('prov_saved_vouchers', JSON.stringify(merged));
-          } catch (e) {
-            console.error("Error writing prov_saved_vouchers to local storage", e);
-          }
-          return merged;
-        });
-      }
-    }).catch(console.warn);
+    const syncVouchersFromCloud = () => {
+      Promise.all([
+        forceRefreshFromCloud('provisiones_state', 'saved_vouchers'),
+        forceRefreshFromCloud('provisiones_state', 'deleted_vouchers')
+      ]).then(([cloudVouchers, cloudDel]) => {
+        if (cloudDel && typeof cloudDel === 'object') {
+          deletedVouchersRef.current = { ...deletedVouchersRef.current, ...cloudDel };
+          try { localStorage.setItem('prov_deleted_vouchers', JSON.stringify(deletedVouchersRef.current)); } catch {}
+        }
+        if (Array.isArray(cloudVouchers) && cloudVouchers.length > 0) {
+          setSavedProvisionRecords(prev => {
+            const del = deletedVouchersRef.current;
+            const map = new Map<string, SavedProvisionRecord>();
+            prev.forEach(r => { if (r && r.id && !del[r.id]) map.set(r.id, sanitizeSavedProvisionRecord(r)); });
+            cloudVouchers.forEach((r: any) => { if (r && r.id && !del[r.id]) map.set(r.id, sanitizeSavedProvisionRecord(r)); });
+            const merged = Array.from(map.values()).sort((a, b) => getRecordTimestamp(b) - getRecordTimestamp(a));
+            try {
+              localStorage.setItem('prov_saved_vouchers', JSON.stringify(merged));
+            } catch (e) {}
+            return merged;
+          });
+        }
+      }).catch(console.warn);
+    };
+
+    syncVouchersFromCloud();
 
     // 2. Real-time subscription for live multi-PC synchronization
     const unsub = subscribeToCloud('provisiones_state', 'saved_vouchers', (data) => {
       if (Array.isArray(data) && data.length > 0) {
         setSavedProvisionRecords(prev => {
+          const del = deletedVouchersRef.current;
           const map = new Map<string, SavedProvisionRecord>();
-          prev.forEach(r => { if (r && r.id) map.set(r.id, sanitizeSavedProvisionRecord(r)); });
-          data.forEach((r: any) => { if (r && r.id) map.set(r.id, sanitizeSavedProvisionRecord(r)); });
+          prev.forEach(r => { if (r && r.id && !del[r.id]) map.set(r.id, sanitizeSavedProvisionRecord(r)); });
+          data.forEach((r: any) => { if (r && r.id && !del[r.id]) map.set(r.id, sanitizeSavedProvisionRecord(r)); });
           const merged = Array.from(map.values()).sort((a, b) => getRecordTimestamp(b) - getRecordTimestamp(a));
           try {
             localStorage.setItem('prov_saved_vouchers', JSON.stringify(merged));
-          } catch (e) {
-            console.error("Error writing prov_saved_vouchers to local storage", e);
-          }
+          } catch (e) {}
           return merged;
         });
       }
     });
-    return () => unsub();
+
+    let lastFocus = Date.now();
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible' && Date.now() - lastFocus > 60000) {
+        lastFocus = Date.now();
+        syncVouchersFromCloud();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibility);
+      unsub();
+    };
   }, []);
 
   const handleReloadCloudHistory = async () => {
     setIsReloadingCloud(true);
     try {
-      const data = await forceRefreshFromCloud('provisiones_state', 'saved_vouchers');
+      const [data, cloudDel] = await Promise.all([
+        forceRefreshFromCloud('provisiones_state', 'saved_vouchers'),
+        forceRefreshFromCloud('provisiones_state', 'deleted_vouchers')
+      ]);
+      if (cloudDel && typeof cloudDel === 'object') {
+        deletedVouchersRef.current = { ...deletedVouchersRef.current, ...cloudDel };
+        try { localStorage.setItem('prov_deleted_vouchers', JSON.stringify(deletedVouchersRef.current)); } catch {}
+      }
       if (Array.isArray(data) && data.length > 0) {
-        const sanitized = data.map(sanitizeSavedProvisionRecord).sort((a, b) => getRecordTimestamp(b) - getRecordTimestamp(a));
+        const del = deletedVouchersRef.current;
+        const map = new Map<string, SavedProvisionRecord>();
+        savedProvisionRecords.forEach(r => { if (r && r.id && !del[r.id]) map.set(r.id, sanitizeSavedProvisionRecord(r)); });
+        data.forEach((r: any) => { if (r && r.id && !del[r.id]) map.set(r.id, sanitizeSavedProvisionRecord(r)); });
+        const sanitized = Array.from(map.values()).sort((a, b) => getRecordTimestamp(b) - getRecordTimestamp(a));
         setSavedProvisionRecords(sanitized);
         try {
           localStorage.setItem('prov_saved_vouchers', JSON.stringify(sanitized));
@@ -936,13 +1040,7 @@ export default function ProvisionesModule({ orders, carriers = [], onUpdateOrder
     };
 
     const updated = [newRecord, ...savedProvisionRecords];
-    setSavedProvisionRecords(updated);
-    saveToCloud('provisiones_state', 'saved_vouchers', updated);
-    try {
-      localStorage.setItem('prov_saved_vouchers', JSON.stringify(updated));
-    } catch (e) {
-      console.error("Error saving local prov_saved_vouchers", e);
-    }
+    persistSavedVouchersMerged(updated, { touchedRecord: newRecord });
 
     // Do NOT auto-populate order.provision with internal SOP-PROV-* support codes;
     // each carrier generates their own invoice number which must be entered manually.
@@ -960,13 +1058,7 @@ export default function ProvisionesModule({ orders, carriers = [], onUpdateOrder
   // Delete saved provision record from history
   const handleDeleteSavedRecord = (id: string) => {
     const updated = savedProvisionRecords.filter(r => r.id !== id);
-    setSavedProvisionRecords(updated);
-    saveToCloud('provisiones_state', 'saved_vouchers', updated);
-    try {
-      localStorage.setItem('prov_saved_vouchers', JSON.stringify(updated));
-    } catch (e) {
-      console.error("Error updating local prov_saved_vouchers", e);
-    }
+    persistSavedVouchersMerged(updated, { deletedId: id });
     setDeletingRecordId(null);
     setSaveSuccessToast('🗑️ Registro de provisión eliminado correctamente');
     setTimeout(() => setSaveSuccessToast(null), 3000);

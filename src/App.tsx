@@ -52,7 +52,12 @@ import {
   syncStateToSupabase, 
   syncOrderToSupabase,
   migrateCustomersToSupabase, 
-  migrateCarriersToSupabase 
+  migrateCarriersToSupabase,
+  AutoBackupEntry,
+  listAutomaticBackups,
+  fetchAutomaticBackupSnapshot,
+  createFullSystemCloudBackup,
+  backfillPedidosEmpleadosOrdersTable
 } from './services/supabaseSyncService';
 import { 
   enqueueSyncEvent, 
@@ -471,6 +476,151 @@ export default function App() {
   const [syncStats, setSyncStats] = useState(getSyncQueueStats());
   const [backupRestoreMessage, setBackupRestoreMessage] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
   const restoreFileInputRef = useRef<HTMLInputElement>(null);
+  const [autoBackups, setAutoBackups] = useState<AutoBackupEntry[]>([]);
+  const [isLoadingAutoBackups, setIsLoadingAutoBackups] = useState(false);
+  const [isRestoringSnapshotKey, setIsRestoringSnapshotKey] = useState<string | null>(null);
+  const [confirmRestoreKey, setConfirmRestoreKey] = useState<string | null>(null);
+
+  const loadAutoBackupsList = async () => {
+    setIsLoadingAutoBackups(true);
+    try {
+      const list = await listAutomaticBackups();
+      setAutoBackups(list);
+    } finally {
+      setIsLoadingAutoBackups(false);
+    }
+  };
+
+  useEffect(() => {
+    if (isBackupModalOpen) {
+      loadAutoBackupsList();
+    } else {
+      setConfirmRestoreKey(null);
+    }
+  }, [isBackupModalOpen]);
+
+  const TOMBSTONE_MAP_FOR_TARGET: Record<string, { col: string; doc: string; localKey?: string }> = {
+    'app_state/orders': { col: 'app_state', doc: 'deleted_orders', localKey: 'lp_deleted_orders' },
+    'pedidos_empleados_state/orders': { col: 'pedidos_empleados_state', doc: 'deleted_orders', localKey: 'latin_pedidos_deleted_orders' },
+    'provisiones_state/saved_vouchers': { col: 'provisiones_state', doc: 'deleted_vouchers', localKey: 'prov_deleted_vouchers' },
+    'horas_extras_state/records': { col: 'horas_extras_state', doc: 'deleted_records', localKey: 'latin_overtime_deleted' },
+    'citas_state/appointments': { col: 'citas_state', doc: 'deleted_appointments', localKey: 'logicoord_deleted_appts' }
+  };
+
+  const mergeCloudArraySnapshot = async (targetKey: string, snapshotArr: any[], userEmail: string): Promise<number> => {
+    const [col, doc] = targetKey.split('/');
+    if (!col || !doc || !Array.isArray(snapshotArr)) return 0;
+    const currentCloud = await forceRefreshFromCloud(col, doc);
+    const currentArr = Array.isArray(currentCloud) ? currentCloud : [];
+    const byId = new globalThis.Map<string, any>();
+    snapshotArr.forEach(item => {
+      if (item && item.id !== undefined) byId.set(String(item.id), item);
+    });
+    currentArr.forEach(item => {
+      if (item && item.id !== undefined) byId.set(String(item.id), item);
+    });
+    const merged = Array.from(byId.values());
+
+    // Clear tombstones for IDs explicitly present in the restored snapshot
+    const tombMeta = TOMBSTONE_MAP_FOR_TARGET[targetKey];
+    if (tombMeta) {
+      try {
+        const cloudDel = await forceRefreshFromCloud(tombMeta.col, tombMeta.doc);
+        if (cloudDel && typeof cloudDel === 'object') {
+          const updatedDel = { ...cloudDel };
+          let changed = false;
+          snapshotArr.forEach(item => {
+            if (item && item.id !== undefined) {
+              const sid = String(item.id);
+              if (updatedDel[sid]) {
+                delete updatedDel[sid];
+                changed = true;
+              }
+            }
+          });
+          if (changed) {
+            await saveToCloud(tombMeta.col, tombMeta.doc, updatedDel, userEmail, true);
+            if (tombMeta.localKey) {
+              safeLocalStorage.setItem(tombMeta.localKey, JSON.stringify(updatedDel));
+            }
+          }
+        }
+      } catch {}
+    }
+
+    await saveToCloud(col, doc, merged, userEmail, true);
+
+    if (targetKey === 'pedidos_empleados_state/orders') {
+      backfillPedidosEmpleadosOrdersTable(merged).catch(() => {});
+    }
+
+    return Math.max(0, merged.length - currentArr.length);
+  };
+
+  const handleCreateManualCloudBackup = async () => {
+    setIsLoadingAutoBackups(true);
+    try {
+      const res = await createFullSystemCloudBackup(currentUser?.email || 'soporteyabi@gmail.com', 'MANUAL_FULL');
+      if (res.ok) {
+        setBackupRestoreMessage({ type: 'success', text: `Respaldo automático creado en Supabase (${res.count} registros protegidos).` });
+        await loadAutoBackupsList();
+      } else {
+        setBackupRestoreMessage({ type: 'error', text: `No se pudo crear el respaldo: ${res.error || 'Error de conexión'}` });
+      }
+    } finally {
+      setIsLoadingAutoBackups(false);
+    }
+  };
+
+  const handleDownloadCloudSnapshot = async (entry: AutoBackupEntry) => {
+    const data = await fetchAutomaticBackupSnapshot(entry.snapshotKey);
+    if (!data) {
+      setBackupRestoreMessage({ type: 'error', text: 'No se encontró contenido para ese punto de respaldo.' });
+      return;
+    }
+    const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${entry.moduleTag}_${entry.createdAt.slice(0, 10)}.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+    setBackupRestoreMessage({ type: 'success', text: `Respaldo "${entry.moduleLabel}" descargado en JSON.` });
+  };
+
+  const handleMergeRestoreCloudSnapshot = async (entry: AutoBackupEntry) => {
+    setConfirmRestoreKey(null);
+    setIsRestoringSnapshotKey(entry.snapshotKey);
+    const userEmail = currentUser?.email || 'soporteyabi@gmail.com';
+    try {
+      const snapData = await fetchAutomaticBackupSnapshot(entry.snapshotKey);
+      if (!snapData) {
+        setBackupRestoreMessage({ type: 'error', text: 'No se pudo descargar el respaldo desde Supabase.' });
+        return;
+      }
+
+      let recoveredCount = 0;
+      if (entry.sourceKey === 'FULL_SYSTEM' && snapData?.modules && typeof snapData.modules === 'object') {
+        for (const [mKey, mArr] of Object.entries(snapData.modules)) {
+          if (Array.isArray(mArr)) {
+            recoveredCount += Math.max(0, await mergeCloudArraySnapshot(mKey, mArr, userEmail));
+          }
+        }
+      } else if (Array.isArray(snapData)) {
+        recoveredCount = Math.max(0, await mergeCloudArraySnapshot(entry.sourceKey, snapData, userEmail));
+      }
+
+      await handleForceCloudSync();
+      setBackupRestoreMessage({
+        type: 'success',
+        text: `Fusión completada para "${entry.moduleLabel}". Registros recuperados añadidos: ${recoveredCount}.`
+      });
+    } catch (err: any) {
+      setBackupRestoreMessage({ type: 'error', text: `Error al restaurar respaldo: ${err?.message || err}` });
+    } finally {
+      setIsRestoringSnapshotKey(null);
+    }
+  };
 
   const handleForceCloudSync = async () => {
     const engineLabel = 'Supabase PostgreSQL';
@@ -572,6 +722,11 @@ export default function App() {
       setSyncStats(getSyncQueueStats());
     }, 15000);
 
+    // Ensure a daily full-system automatic cloud backup exists once per day
+    const dailyBackupTimer = setTimeout(() => {
+      createFullSystemCloudBackup(currentUser?.email || 'soporteyabi@gmail.com', 'DAILY').catch(() => {});
+    }, 8000);
+
     const handleSyncUpdate = () => {
       setSyncStats(getSyncQueueStats());
     };
@@ -580,6 +735,7 @@ export default function App() {
     return () => {
       unsubStatus();
       clearInterval(interval);
+      clearTimeout(dailyBackupTimer);
       window.removeEventListener('SYNC_QUEUE_UPDATED', handleSyncUpdate);
     };
   }, []);
@@ -1195,24 +1351,73 @@ export default function App() {
         console.warn('[saveOrders] Serialized cloud save error:', err);
       });
   };
-  const saveCarriers = (updated: Carrier[]) => {
+  const saveCarriers = (updated: Carrier[], options?: { deletedId?: string }) => {
     const sanitized = ensureUniqueCarrierIds(updated);
     setCarriers(sanitized);
     safeLocalStorage.setItem('lp_carriers', JSON.stringify(sanitized));
-    saveToCloud('app_state', 'carriers', sanitized);
-    migrateCarriersToSupabase(sanitized);
+    const userEmail = currentUser?.email || 'soporteyabi@gmail.com';
+    const deletedId = options?.deletedId;
+    forceRefreshFromCloud('app_state', 'carriers').then(cloudArr => {
+      const map = new globalThis.Map<string, Carrier>();
+      if (Array.isArray(cloudArr)) {
+        cloudArr.forEach((c: Carrier) => {
+          if (c?.id && c.id !== deletedId) map.set(c.id, c);
+        });
+      }
+      sanitized.forEach(c => {
+        if (c?.id && c.id !== deletedId) map.set(c.id, c);
+      });
+      const merged = ensureUniqueCarrierIds(Array.from(map.values()));
+      saveToCloud('app_state', 'carriers', merged, userEmail, true);
+      migrateCarriersToSupabase(merged);
+    }).catch(() => {
+      saveToCloud('app_state', 'carriers', sanitized, userEmail, true);
+      migrateCarriersToSupabase(sanitized);
+    });
   };
-  const saveCustomers = (updated: Customer[]) => {
+  const saveCustomers = (updated: Customer[], options?: { deletedId?: string }) => {
     const sanitized = ensureUniqueCustomerIds(updated);
     setCustomers(sanitized);
     safeLocalStorage.setItem('lp_customers', JSON.stringify(sanitized));
-    saveToCloud('app_state', 'customers', sanitized);
-    migrateCustomersToSupabase(sanitized);
+    const userEmail = currentUser?.email || 'soporteyabi@gmail.com';
+    const deletedId = options?.deletedId;
+    forceRefreshFromCloud('app_state', 'customers').then(cloudArr => {
+      const map = new globalThis.Map<string, Customer>();
+      if (Array.isArray(cloudArr)) {
+        cloudArr.forEach((c: Customer) => {
+          if (c?.id && c.id !== deletedId) map.set(c.id, c);
+        });
+      }
+      sanitized.forEach(c => {
+        if (c?.id && c.id !== deletedId) map.set(c.id, c);
+      });
+      const merged = ensureUniqueCustomerIds(Array.from(map.values()));
+      saveToCloud('app_state', 'customers', merged, userEmail, true);
+      migrateCustomersToSupabase(merged);
+    }).catch(() => {
+      saveToCloud('app_state', 'customers', sanitized, userEmail, true);
+      migrateCustomersToSupabase(sanitized);
+    });
   };
-  const saveNovedades = (updated: Novedad[]) => {
+  const saveNovedades = (updated: Novedad[], options?: { deletedId?: string }) => {
     setNovedades(updated);
     safeLocalStorage.setItem('lp_novedades', JSON.stringify(updated));
-    saveToCloud('app_state', 'novedades', updated);
+    const userEmail = currentUser?.email || 'soporteyabi@gmail.com';
+    const deletedId = options?.deletedId;
+    forceRefreshFromCloud('app_state', 'novedades').then(cloudArr => {
+      const map = new globalThis.Map<string, Novedad>();
+      if (Array.isArray(cloudArr)) {
+        cloudArr.forEach((n: Novedad) => {
+          if (n?.id && n.id !== deletedId) map.set(n.id, n);
+        });
+      }
+      updated.forEach(n => {
+        if (n?.id && n.id !== deletedId) map.set(n.id, n);
+      });
+      saveToCloud('app_state', 'novedades', Array.from(map.values()), userEmail, true);
+    }).catch(() => {
+      saveToCloud('app_state', 'novedades', updated, userEmail, true);
+    });
   };
   const saveReminders = (updated: Reminder[]) => {
     setReminders(updated);
@@ -3437,8 +3642,9 @@ export default function App() {
 
   const confirmDeleteCarrier = () => {
     if (!carrierToDelete) return;
-    const updated = carriers.filter(c => c.id !== carrierToDelete);
-    saveCarriers(updated);
+    const deletedId = carrierToDelete;
+    const updated = carriers.filter(c => c.id !== deletedId);
+    saveCarriers(updated, { deletedId });
     setCarrierToDelete(null);
     setIsCarrierFormOpen(false);
   };
@@ -3553,8 +3759,9 @@ export default function App() {
 
   const confirmDeleteCustomer = () => {
     if (!customerToDelete) return;
-    const updated = customers.filter(c => c.id !== customerToDelete);
-    saveCustomers(updated);
+    const deletedId = customerToDelete;
+    const updated = customers.filter(c => c.id !== deletedId);
+    saveCustomers(updated, { deletedId });
     setCustomerToDelete(null);
     setIsCustomerFormOpen(false);
   };
@@ -6315,7 +6522,7 @@ export default function App() {
               novedades={novedades}
               onAddNovedad={row => saveNovedades([row, ...novedades])}
               onUpdateNovedad={row => saveNovedades(novedades.map(n => n.id === row.id ? row : n))}
-              onDeleteNovedad={id => saveNovedades(novedades.filter(n => n.id !== id))}
+              onDeleteNovedad={id => saveNovedades(novedades.filter(n => n.id !== id), { deletedId: id })}
             />
           ) : null}
 
@@ -9248,6 +9455,111 @@ export default function App() {
                     }}
                   />
                 </div>
+              </div>
+
+              {/* Automatic Cloud Backup History Vault */}
+              <div className="bg-slate-900/70 border border-emerald-500/30 rounded-lg p-4 space-y-3 md:col-span-2">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-slate-800 pb-2.5">
+                  <div>
+                    <div className="flex items-center gap-2 text-emerald-400 font-bold text-xs uppercase">
+                      <ShieldCheck className="w-4 h-4" /> Respaldos Automáticos en la Nube (Anti-Pérdida)
+                    </div>
+                    <p className="text-[10px] text-slate-400 mt-0.5">
+                      La app guarda puntos de restauración por hora, respaldo diario y copias preventivas antes de cualquier reducción de registros en Supabase.
+                    </p>
+                  </div>
+                  <div className="flex items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      onClick={loadAutoBackupsList}
+                      disabled={isLoadingAutoBackups}
+                      className="px-2.5 py-1.5 bg-slate-950 hover:bg-slate-800 border border-slate-700 text-slate-300 rounded text-[10px] font-bold uppercase cursor-pointer"
+                    >
+                      Actualizar
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleCreateManualCloudBackup}
+                      disabled={isLoadingAutoBackups}
+                      className="px-3 py-1.5 bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-500/40 text-emerald-300 rounded text-[10px] font-bold uppercase cursor-pointer"
+                    >
+                      + Crear Respaldo Ahora
+                    </button>
+                  </div>
+                </div>
+
+                {isLoadingAutoBackups ? (
+                  <p className="text-[11px] text-slate-400 py-3 text-center">Consultando puntos de respaldo en Supabase...</p>
+                ) : autoBackups.length === 0 ? (
+                  <p className="text-[11px] text-slate-400 py-3 text-center">
+                    Aún no hay puntos registrados en esta sesión. Haz clic en "+ Crear Respaldo Ahora" o guarda cambios para generar el primer historial.
+                  </p>
+                ) : (
+                  <div className="max-h-56 overflow-y-auto space-y-2 pr-1">
+                    {autoBackups.map((entry) => (
+                      <div
+                        key={entry.snapshotKey}
+                        className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 bg-slate-950/80 border border-slate-800 rounded-md px-3 py-2 text-[10px]"
+                      >
+                        <div className="min-w-0">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className={`px-1.5 py-0.5 rounded font-bold uppercase text-[9px] ${
+                              entry.reason === 'PRE_SHRINK'
+                                ? 'bg-amber-500/20 text-amber-300 border border-amber-500/40'
+                                : entry.reason === 'DAILY' || entry.reason === 'MANUAL_FULL'
+                                ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40'
+                                : 'bg-sky-500/20 text-sky-300 border border-sky-500/40'
+                            }`}>
+                              {entry.reason === 'PRE_SHRINK' ? 'PRE-CAMBIO' : entry.reason === 'DAILY' ? 'DIARIO' : entry.reason === 'MANUAL_FULL' ? 'MANUAL' : 'POR HORA'}
+                            </span>
+                            <span className="font-bold text-white truncate">{entry.moduleLabel}</span>
+                            <span className="text-hud-accent font-bold">({entry.recordCount} reg.)</span>
+                          </div>
+                          <div className="text-slate-400 mt-0.5 truncate">
+                            {new Date(entry.createdAt).toLocaleString('es-CO')} · {entry.createdBy}
+                          </div>
+                        </div>
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => handleDownloadCloudSnapshot(entry)}
+                            className="px-2 py-1 bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-300 rounded text-[10px] font-bold uppercase cursor-pointer"
+                          >
+                            JSON
+                          </button>
+                          {confirmRestoreKey === entry.snapshotKey ? (
+                            <>
+                              <button
+                                type="button"
+                                disabled={isRestoringSnapshotKey === entry.snapshotKey}
+                                onClick={() => handleMergeRestoreCloudSnapshot(entry)}
+                                className="px-2.5 py-1 bg-emerald-500/30 hover:bg-emerald-500/40 border border-emerald-400/60 text-emerald-200 rounded text-[10px] font-bold uppercase cursor-pointer disabled:opacity-50"
+                              >
+                                {isRestoringSnapshotKey === entry.snapshotKey ? 'Fusionando...' : 'Confirmar Fusión'}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setConfirmRestoreKey(null)}
+                                className="px-2 py-1 bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-400 rounded text-[10px] font-bold uppercase cursor-pointer"
+                              >
+                                Cancelar
+                              </button>
+                            </>
+                          ) : (
+                            <button
+                              type="button"
+                              disabled={isRestoringSnapshotKey === entry.snapshotKey}
+                              onClick={() => setConfirmRestoreKey(entry.snapshotKey)}
+                              className="px-2.5 py-1 bg-sky-500/20 hover:bg-sky-500/30 border border-sky-500/40 text-sky-300 rounded text-[10px] font-bold uppercase cursor-pointer disabled:opacity-50"
+                            >
+                              {isRestoringSnapshotKey === entry.snapshotKey ? 'Fusionando...' : 'Restaurar'}
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
               </div>
 
               {/* Deduplication Card */}

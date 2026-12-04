@@ -9,7 +9,7 @@ import {
   Activity, Bell, AlertTriangle, CheckCircle2, Clock, Search, 
   ChevronLeft, ChevronRight, CheckSquare, Info, History
 } from 'lucide-react';
-import { saveToCloud, subscribeToCloud } from '../firebaseService';
+import { saveToCloud, subscribeToCloud, forceRefreshFromCloud } from '../firebaseService';
 import { Customer } from '../types';
 import { 
   sendPushNotification, 
@@ -135,18 +135,74 @@ export default function CitasModule({ customers = [] }: { customers?: Customer[]
     }
   });
 
-  // Loop locks for Firestore updates of arrays
+  // Loop locks & cloud merge chains for multi-PC updates
   const lastSavedAppointments = useRef<string>('');
   const lastSavedClients = useRef<string>('');
   const lastSavedArchived = useRef<string>('');
+  const cloudApptChainRef = useRef<Promise<void>>(Promise.resolve());
+  const deletedApptIdsRef = useRef<Record<string, string>>((() => {
+    try {
+      const raw = safeLocalStorage.getItem('logicoord_deleted_appts');
+      return raw ? JSON.parse(raw) : {};
+    } catch {
+      return {};
+    }
+  })());
 
-  const saveAppointments = (updated: Cita[] | ((prev: Cita[]) => Cita[])) => {
+  const persistMergedCitasCollection = (
+    docId: 'appointments' | 'archived',
+    localNext: Cita[],
+    deletedId?: number
+  ) => {
+    if (deletedId !== undefined) {
+      deletedApptIdsRef.current = { ...deletedApptIdsRef.current, [String(deletedId)]: new Date().toISOString() };
+      safeLocalStorage.setItem('logicoord_deleted_appts', JSON.stringify(deletedApptIdsRef.current));
+    }
+
+    cloudApptChainRef.current = cloudApptChainRef.current
+      .then(async () => {
+        const [cloudArr, cloudDel] = await Promise.all([
+          forceRefreshFromCloud('citas_state', docId),
+          forceRefreshFromCloud('citas_state', 'deleted_appointments')
+        ]);
+
+        const mergedDel: Record<string, string> = {
+          ...(cloudDel && typeof cloudDel === 'object' ? cloudDel : {}),
+          ...deletedApptIdsRef.current
+        };
+        if (deletedId !== undefined) {
+          mergedDel[String(deletedId)] = new Date().toISOString();
+          await saveToCloud('citas_state', 'deleted_appointments', mergedDel, 'soporteyabi@gmail.com', true);
+        }
+        deletedApptIdsRef.current = mergedDel;
+        safeLocalStorage.setItem('logicoord_deleted_appts', JSON.stringify(mergedDel));
+
+        const map = new Map<string, Cita>();
+        if (Array.isArray(cloudArr)) {
+          cloudArr.forEach((item: any) => {
+            if (item && item.id !== undefined && !mergedDel[String(item.id)]) {
+              map.set(String(item.id), item);
+            }
+          });
+        }
+        localNext.forEach(item => {
+          if (item && item.id !== undefined && !mergedDel[String(item.id)]) {
+            map.set(String(item.id), item);
+          }
+        });
+        const merged = Array.from(map.values());
+        await saveToCloud('citas_state', docId, merged, 'soporteyabi@gmail.com', true);
+      })
+      .catch(() => {});
+  };
+
+  const saveAppointments = (updated: Cita[] | ((prev: Cita[]) => Cita[]), options?: { deletedId?: number }) => {
     setAppointments(prev => {
       const next = typeof updated === 'function' ? updated(prev) : updated;
       const raw = JSON.stringify(next);
       lastSavedAppointments.current = raw;
       safeLocalStorage.setItem('logicoord_appointments', raw);
-      saveToCloud('citas_state', 'appointments', next);
+      persistMergedCitasCollection('appointments', next, options?.deletedId);
       return next;
     });
   };
@@ -162,25 +218,36 @@ export default function CitasModule({ customers = [] }: { customers?: Customer[]
     });
   };
 
-  const saveArchived = (updated: Cita[] | ((prev: Cita[]) => Cita[])) => {
+  const saveArchived = (updated: Cita[] | ((prev: Cita[]) => Cita[]), options?: { deletedId?: number }) => {
     setArchived(prev => {
       const next = typeof updated === 'function' ? updated(prev) : updated;
       const raw = JSON.stringify(next);
       lastSavedArchived.current = raw;
       safeLocalStorage.setItem('logicoord_archived', raw);
-      saveToCloud('citas_state', 'archived', next);
+      persistMergedCitasCollection('archived', next, options?.deletedId);
       return next;
     });
   };
 
   // Subscribe to real-time changes in Firestore
   useEffect(() => {
+    forceRefreshFromCloud('citas_state', 'deleted_appointments').then(cloudDel => {
+      if (cloudDel && typeof cloudDel === 'object') {
+        const merged = { ...deletedApptIdsRef.current, ...cloudDel };
+        deletedApptIdsRef.current = merged;
+        safeLocalStorage.setItem('logicoord_deleted_appts', JSON.stringify(merged));
+        setAppointments(prev => prev.filter(item => item && !merged[String(item.id)]));
+        setArchived(prev => prev.filter(item => item && !merged[String(item.id)]));
+      }
+    }).catch(() => {});
+
     const unsubAppts = subscribeToCloud('citas_state', 'appointments', (data) => {
       if (Array.isArray(data) && data.length > 0) {
+        const del = deletedApptIdsRef.current;
         setAppointments(prev => {
           const map = new Map<string, any>();
-          prev.forEach(item => { if (item && item.id !== undefined) map.set(String(item.id), item); });
-          data.forEach(item => { if (item && item.id !== undefined) map.set(String(item.id), item); });
+          prev.forEach(item => { if (item && item.id !== undefined && !del[String(item.id)]) map.set(String(item.id), item); });
+          data.forEach(item => { if (item && item.id !== undefined && !del[String(item.id)]) map.set(String(item.id), item); });
           const merged = Array.from(map.values());
           const raw = JSON.stringify(merged);
           lastSavedAppointments.current = raw;
@@ -207,10 +274,11 @@ export default function CitasModule({ customers = [] }: { customers?: Customer[]
 
     const unsubArchived = subscribeToCloud('citas_state', 'archived', (data) => {
       if (Array.isArray(data) && data.length > 0) {
+        const del = deletedApptIdsRef.current;
         setArchived(prev => {
           const map = new Map<string, any>();
-          prev.forEach(item => { if (item && item.id !== undefined) map.set(String(item.id), item); });
-          data.forEach(item => { if (item && item.id !== undefined) map.set(String(item.id), item); });
+          prev.forEach(item => { if (item && item.id !== undefined && !del[String(item.id)]) map.set(String(item.id), item); });
+          data.forEach(item => { if (item && item.id !== undefined && !del[String(item.id)]) map.set(String(item.id), item); });
           const merged = Array.from(map.values());
           const raw = JSON.stringify(merged);
           lastSavedArchived.current = raw;
@@ -395,9 +463,9 @@ export default function CitasModule({ customers = [] }: { customers?: Customer[]
       message: '¿Está seguro de que desea eliminar esta cita de forma definitiva? Esta acción no se puede deshacer.',
       onConfirm: () => {
         if (isArchivedList) {
-          saveArchived(prev => prev.filter(c => c.id !== id));
+          saveArchived(prev => prev.filter(c => c.id !== id), { deletedId: id });
         } else {
-          saveAppointments(prev => prev.filter(c => c.id !== id));
+          saveAppointments(prev => prev.filter(c => c.id !== id), { deletedId: id });
         }
         setConfirmState(prev => ({ ...prev, isOpen: false }));
       }

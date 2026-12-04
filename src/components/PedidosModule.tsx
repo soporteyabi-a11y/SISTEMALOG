@@ -14,7 +14,7 @@ import {
 } from 'lucide-react';
 import * as XLSX from 'xlsx';
 import { saveToCloud, subscribeToCloud, forceRefreshFromCloud, loadFromCloud, getCloudStatus } from '../firebaseService';
-import { syncPedidoEmpleadoToSupabase, deletePedidoEmpleadoFromSupabase } from '../services/supabaseSyncService';
+import { syncPedidoEmpleadoToSupabase, deletePedidoEmpleadoFromSupabase, backfillPedidosEmpleadosOrdersTable } from '../services/supabaseSyncService';
 import { CLOUD_SEED_PRODUCTS, CLOUD_SEED_ORDERS } from '../data/pedidosCatalogSeed';
 import { AppUser } from '../types';
 
@@ -446,6 +446,8 @@ export default function PedidosModule({
   const lastSavedOrders = useRef<string>(JSON.stringify(orders));
   const lastSavedConfig = useRef<string>(JSON.stringify(config));
   const cloudOrdersSaveChainRef = useRef<Promise<void>>(Promise.resolve());
+  const cloudProductsSaveChainRef = useRef<Promise<void>>(Promise.resolve());
+  const hasBackfilledOrdersRef = useRef<boolean>(false);
   const deletedOrdersRef = useRef<Record<string, string>>((() => {
     try {
       const raw = localStorage.getItem('latin_pedidos_local_state');
@@ -453,6 +455,18 @@ export default function PedidosModule({
         const parsed = JSON.parse(raw);
         if (parsed && parsed.deletedOrders && typeof parsed.deletedOrders === 'object') {
           return parsed.deletedOrders;
+        }
+      }
+    } catch {}
+    return {};
+  })());
+  const deletedProductsRef = useRef<Record<string, string>>((() => {
+    try {
+      const raw = localStorage.getItem('latin_pedidos_local_state');
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed && parsed.deletedProducts && typeof parsed.deletedProducts === 'object') {
+          return parsed.deletedProducts;
         }
       }
     } catch {}
@@ -579,6 +593,11 @@ export default function PedidosModule({
           Promise.all(rescuedOrders.map(o => syncPedidoEmpleadoToSupabase(o))).catch(() => {});
           triggerToast(`Se recuperaron y sincronizaron ${rescuedOrders.length} pedido(s) locales con Supabase`, 'success');
         }
+
+        if (!hasBackfilledOrdersRef.current && mergedSorted.length > 0) {
+          hasBackfilledOrdersRef.current = true;
+          backfillPedidosEmpleadosOrdersTable(mergedSorted).catch(() => {});
+        }
       }
 
       if (cloudConfig && typeof cloudConfig === 'object') {
@@ -671,22 +690,78 @@ export default function PedidosModule({
     };
   }, []);
 
-  const updateLocalCache = (key: 'products' | 'orders' | 'config' | 'deletedOrders', value: any) => {
+  const updateLocalCache = (key: 'products' | 'orders' | 'config' | 'deletedOrders' | 'deletedProducts', value: any) => {
     try {
       const current = localStorage.getItem('latin_pedidos_local_state');
-      let base: any = { products: SEED_PRODUCTS, orders: [], config: DEFAULT_CONFIG, deletedOrders: {} };
+      let base: any = { products: SEED_PRODUCTS, orders: [], config: DEFAULT_CONFIG, deletedOrders: {}, deletedProducts: {} };
       if (current) base = JSON.parse(current);
       base[key] = value;
       localStorage.setItem('latin_pedidos_local_state', JSON.stringify(base));
     } catch (e) {}
   };
 
-  // Safe action-based persistence wrappers
-  const saveProducts = (updatedProds: Product[]) => {
+  // Safe action-based persistence wrappers with serialized read-merge-write
+  const saveProducts = (
+    updatedProds: Product[],
+    options?: { touchedProduct?: Product; deletedProductId?: number }
+  ) => {
     setProducts(updatedProds);
     lastSavedProducts.current = JSON.stringify(updatedProds);
     updateLocalCache('products', updatedProds);
-    saveToCloud('pedidos_empleados_state', 'products', updatedProds);
+
+    const userEmail = currentUser?.email || 'soporteyabi@gmail.com';
+    const touchedProduct = options?.touchedProduct;
+    const deletedProductId = options?.deletedProductId;
+
+    if (deletedProductId !== undefined) {
+      deletedProductsRef.current = {
+        ...deletedProductsRef.current,
+        [String(deletedProductId)]: new Date().toISOString()
+      };
+      updateLocalCache('deletedProducts', deletedProductsRef.current);
+    }
+
+    cloudProductsSaveChainRef.current = cloudProductsSaveChainRef.current
+      .then(async () => {
+        const [cloudProdsRaw, cloudDelProdsRaw] = await Promise.all([
+          forceRefreshFromCloud('pedidos_empleados_state', 'products'),
+          forceRefreshFromCloud('pedidos_empleados_state', 'deleted_products')
+        ]);
+
+        const mergedDel: Record<string, string> = {
+          ...(cloudDelProdsRaw && typeof cloudDelProdsRaw === 'object' ? cloudDelProdsRaw : {}),
+          ...deletedProductsRef.current
+        };
+        if (deletedProductId !== undefined) {
+          mergedDel[String(deletedProductId)] = new Date().toISOString();
+          await saveToCloud('pedidos_empleados_state', 'deleted_products', mergedDel, userEmail, true);
+        }
+        deletedProductsRef.current = mergedDel;
+        updateLocalCache('deletedProducts', mergedDel);
+
+        const cloudList: Product[] = Array.isArray(cloudProdsRaw) ? cloudProdsRaw : [];
+        const byId = new Map<string, Product>();
+        for (const cp of cloudList) {
+          if (cp && cp.id !== undefined && !mergedDel[String(cp.id)]) {
+            byId.set(String(cp.id), cp);
+          }
+        }
+        if (touchedProduct && touchedProduct.id !== undefined && !mergedDel[String(touchedProduct.id)]) {
+          byId.set(String(touchedProduct.id), touchedProduct);
+        } else if (deletedProductId === undefined) {
+          for (const lp of updatedProds) {
+            if (lp && lp.id !== undefined && !mergedDel[String(lp.id)] && !byId.has(String(lp.id))) {
+              byId.set(String(lp.id), lp);
+            }
+          }
+        }
+        const finalProds = byId.size > 0 ? Array.from(byId.values()) : updatedProds;
+        lastSavedProducts.current = JSON.stringify(finalProds);
+        setProducts(finalProds);
+        updateLocalCache('products', finalProds);
+        await saveToCloud('pedidos_empleados_state', 'products', finalProds, userEmail, true);
+      })
+      .catch(err => console.warn('[PedidosModule] Error in saveProducts cloud merge:', err));
   };
 
   // Serialized Read-Merge-Write for Orders: prevents stale tabs from overwriting concurrent employee orders
@@ -1124,7 +1199,7 @@ export default function PedidosModule({
       triggerToast('Producto creado con éxito', 'success');
     }
 
-    saveProducts(updatedProds);
+    saveProducts(updatedProds, { touchedProduct: newProd });
     handleResetProdForm();
   };
 
@@ -1147,7 +1222,7 @@ export default function PedidosModule({
 
   const handleDeleteProduct = (prodId: number) => {
     if (window.confirm('¿Desea eliminar este producto globalmente?')) {
-      saveProducts(products.filter(p => p.id !== prodId));
+      saveProducts(products.filter(p => p.id !== prodId), { deletedProductId: prodId });
       triggerToast('Producto eliminado correctamente', 'success');
     }
   };
