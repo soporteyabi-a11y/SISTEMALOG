@@ -10,7 +10,7 @@ import {
   Plus, CheckCircle2, FileSpreadsheet, Printer, Download, Sparkles, 
   Lock, Unlock, LogIn, LogOut, ArrowLeft, RefreshCw, Calendar, 
   User, CreditCard, ChevronRight, ChevronDown, ShoppingCart, Percent, Heart, AlertTriangle,
-  Copy, ExternalLink, Share2, Check, Cloud, Database, ShieldCheck
+  Copy, ExternalLink, Share2, Check, Cloud, Database, ShieldCheck, Image as ImageIcon, X
 } from 'lucide-react';
 import * as XLSX from 'xlsx';
 import { saveToCloud, subscribeToCloud, forceRefreshFromCloud, loadFromCloud, getCloudStatus } from '../firebaseService';
@@ -56,6 +56,7 @@ const localStorage = safeLocalStorage;
 interface CartItem {
   id: number;
   code?: string;
+  ean?: string;
   name: string;
   price: number; // base price without IVA
   category?: string;
@@ -66,6 +67,7 @@ interface CartItem {
 interface Product {
   id: number;
   code: string;
+  ean?: string;
   name: string;
   price: number; // base price without IVA
   category?: string;
@@ -173,6 +175,77 @@ const safeGetTime = (dateStr: any): number => {
 const getOrderSortTimestamp = (o: Partial<Order> | null | undefined): number => {
   if (!o) return 0;
   return Math.max(safeGetTime(o.date), extractLpOrderTimestamp(o.id));
+};
+
+const computeEan13CheckDigit = (digits12: string): string => {
+  const padded = digits12.replace(/\D/g, '').slice(0, 12).padStart(12, '0');
+  let sum = 0;
+  for (let i = 0; i < 12; i++) {
+    const num = Number(padded[i]) || 0;
+    sum += i % 2 === 0 ? num : num * 3;
+  }
+  const mod = sum % 10;
+  return String(mod === 0 ? 0 : 10 - mod);
+};
+
+const buildStandardEan13 = (id: any, code?: string): string => {
+  const idDigits = String(id ?? '').replace(/\D/g, '');
+  if (idDigits.length > 0 && idDigits.length <= 5) {
+    return `77010088${idDigits.padStart(5, '0')}`;
+  }
+  const sourceDigits = idDigits || String(code ?? '').replace(/\D/g, '') || '1';
+  const body9 = sourceDigits.slice(-9).padStart(9, '0');
+  const base12 = `770${body9}`;
+  return `${base12}${computeEan13CheckDigit(base12)}`;
+};
+
+const resolveDisplayEan = (
+  item: { id?: any; code?: string; ean?: string } | null | undefined,
+  catalogProducts: Product[] = []
+): string => {
+  if (!item) return '7701008800000';
+  const ownEan = String(item.ean || '').trim();
+  if (ownEan) return ownEan;
+  const matched = catalogProducts.find(p => {
+    if (!p) return false;
+    if (item.id !== undefined && p.id === item.id) return true;
+    if (item.code && p.code && String(p.code).trim().toUpperCase() === String(item.code).trim().toUpperCase()) return true;
+    return false;
+  });
+  const catalogEan = String(matched?.ean || '').trim();
+  if (catalogEan) return catalogEan;
+  return buildStandardEan13(item.id, item.code);
+};
+
+const parseOrderDateDayMonthYear = (dateStr: string): { day: string; month: string; year: string } => {
+  if (typeof dateStr === 'string' && dateStr.trim()) {
+    const coMatch = dateStr.trim().match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})/);
+    if (coMatch) {
+      return {
+        day: coMatch[1].padStart(2, '0'),
+        month: coMatch[2].padStart(2, '0'),
+        year: coMatch[3]
+      };
+    }
+    const isoMatch = dateStr.trim().match(/^(\d{4})-(\d{2})-(\d{2})/);
+    if (isoMatch) {
+      return {
+        day: isoMatch[3],
+        month: isoMatch[2],
+        year: isoMatch[1]
+      };
+    }
+  }
+  const ts = safeGetTime(dateStr);
+  if (ts > 0) {
+    const d = new Date(ts);
+    return {
+      day: String(d.getDate()).padStart(2, '0'),
+      month: String(d.getMonth() + 1).padStart(2, '0'),
+      year: String(d.getFullYear())
+    };
+  }
+  return { day: '--', month: '--', year: '----' };
 };
 
 function numeroALetras(num: number): string {
@@ -412,6 +485,7 @@ export default function PedidosModule({
   // Product CRUD states
   const [pId, setPId] = useState<number | null>(null);
   const [pCode, setPCode] = useState('');
+  const [pEan, setPEan] = useState('');
   const [pName, setPName] = useState('');
   const [pPrice, setPPrice] = useState<number>(0);
   const [pCat, setPCat] = useState('');
@@ -433,6 +507,8 @@ export default function PedidosModule({
   const [editOrderId, setEditOrderId] = useState<string | null>(null);
   const [lastSubmittedOrder, setLastSubmittedOrder] = useState<Order | null>(null);
   const [orderToPrint, setOrderToPrint] = useState<Order | null>(null);
+  const [printChoiceOrder, setPrintChoiceOrder] = useState<Order | null>(null);
+  const [isGeneratingPng, setIsGeneratingPng] = useState(false);
 
   // Notification messages
   const [toast, setToast] = useState<{ message: string; type: 'success' | 'error' | 'info' } | null>(null);
@@ -895,7 +971,7 @@ export default function PedidosModule({
     if (existing) {
       setCart(cart.map(item => item.id === p.id ? { ...item, qty: item.qty + 1 } : item));
     } else {
-      setCart([...cart, { id: p.id, code: p.code, name: p.name, price: p.price, category: p.category, image: p.image, qty: 1 }]);
+      setCart([...cart, { id: p.id, code: p.code, ean: p.ean, name: p.name, price: p.price, category: p.category, image: p.image, qty: 1 }]);
     }
     triggerToast(`"${p.name}" agregado al carrito`, 'success');
   };
@@ -1038,7 +1114,7 @@ export default function PedidosModule({
       if (!p) return false;
       const pAny = p as any;
       const matchCat = filterCat === 'Todos' || p.category === filterCat;
-      const full = cleanNorm(`${p.name} ${p.code || ''} ${p.category || ''} ${pAny.description || ''}`);
+      const full = cleanNorm(`${p.name} ${p.code || ''} ${p.ean || ''} ${p.category || ''} ${pAny.description || ''}`);
       const matchSearch = words.every(w => full.includes(w));
       return matchSearch && matchCat && p.active !== false;
     });
@@ -1066,7 +1142,7 @@ export default function PedidosModule({
     return safeProducts.filter(p => {
       if (!p) return false;
       const pAny = p as any;
-      const full = cleanNorm(`${p.name} ${p.code || ''} ${p.category || ''} ${pAny.description || ''}`);
+      const full = cleanNorm(`${p.name} ${p.code || ''} ${p.ean || ''} ${p.category || ''} ${pAny.description || ''}`);
       return words.every(w => full.includes(w));
     });
   }, [products, adminProductSearch]);
@@ -1162,6 +1238,7 @@ export default function PedidosModule({
 
   const handleSaveProduct = () => {
     const cleanCode = pCode.trim().toUpperCase();
+    const cleanEan = pEan.trim().toUpperCase().replace(/\s+/g, '');
     const cleanName = pName.trim();
     if (!cleanCode) {
       triggerToast('El código es obligatorio', 'error');
@@ -1169,6 +1246,10 @@ export default function PedidosModule({
     }
     if (!cleanName || pPrice <= 0) {
       triggerToast('Nombre y precio base mayor a cero son obligatorios', 'error');
+      return;
+    }
+    if (cleanEan && cleanEan.length > 14) {
+      triggerToast('El EAN no puede superar 14 dígitos', 'error');
       return;
     }
 
@@ -1182,6 +1263,7 @@ export default function PedidosModule({
     const newProd: Product = {
       id: targetId,
       code: cleanCode,
+      ean: cleanEan || undefined,
       name: cleanName,
       price: pPrice,
       category: pCat.trim() || 'General',
@@ -1206,6 +1288,7 @@ export default function PedidosModule({
   const handleEditProduct = (p: Product) => {
     setPId(p.id);
     setPCode(p.code);
+    setPEan(p.ean || '');
     setPName(p.name);
     setPPrice(p.price);
     setPCat(p.category || '');
@@ -1230,6 +1313,7 @@ export default function PedidosModule({
   const handleResetProdForm = () => {
     setPId(null);
     setPCode('');
+    setPEan('');
     setPName('');
     setPPrice(0);
     setPCat('');
@@ -1257,7 +1341,8 @@ export default function PedidosModule({
     }
   };
 
-  const handlePrintAdminOrder = (order: Order) => {
+  const triggerOrderPaperPrint = (order: Order) => {
+    setPrintChoiceOrder(null);
     setOrderToPrint(order);
     document.body.classList.add('print-receipt-mode');
     setTimeout(() => {
@@ -1265,6 +1350,419 @@ export default function PedidosModule({
       document.body.classList.remove('print-receipt-mode');
       setOrderToPrint(null);
     }, 150);
+  };
+
+  const downloadOrderReceiptPng = async (order: Order) => {
+    setIsGeneratingPng(true);
+    try {
+      const W = 1240;
+      const P = 48;
+      const items = Array.isArray(order.items) ? order.items : [];
+      const rowH = 38;
+      const tableHeaderH = 36;
+      const H = Math.max(980, 560 + items.length * rowH + 290);
+
+      const canvas = document.createElement('canvas');
+      canvas.width = W;
+      canvas.height = H;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) throw new Error('Canvas no disponible');
+
+      // White background
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(0, 0, W, H);
+
+      // Helper text wrap
+      const fitText = (text: string, maxW: number): string => {
+        let s = String(text || '');
+        if (ctx.measureText(s).width <= maxW) return s;
+        while (s.length > 3 && ctx.measureText(s + '…').width > maxW) {
+          s = s.slice(0, -1);
+        }
+        return s + '…';
+      };
+
+      const wrapLines = (text: string, maxW: number): string[] => {
+        const words = String(text || '').split(/\s+/);
+        const lines: string[] = [];
+        let line = '';
+        for (const w of words) {
+          const test = line ? `${line} ${w}` : w;
+          if (ctx.measureText(test).width > maxW && line) {
+            lines.push(line);
+            line = w;
+          } else {
+            line = test;
+          }
+        }
+        if (line) lines.push(line);
+        return lines;
+      };
+
+      // 1. Header: Logo Box + Company Details
+      let y = P;
+      ctx.strokeStyle = '#0c2340';
+      ctx.lineWidth = 4;
+      ctx.strokeRect(P, y, 220, 108);
+      ctx.fillStyle = '#0c2340';
+      ctx.textAlign = 'center';
+      ctx.font = '900 32px Inter, Arial, sans-serif';
+      ctx.fillText('LATIN', P + 110, y + 40);
+      ctx.font = '700 26px Inter, Arial, sans-serif';
+      ctx.fillText('PRODUCTS', P + 110, y + 70);
+      ctx.fillStyle = '#0096c7';
+      ctx.font = '700 10px Inter, Arial, sans-serif';
+      ctx.fillText('S.A.S. • CONTROL LOGÍSTICO', P + 110, y + 92);
+
+      // Company text block
+      ctx.textAlign = 'left';
+      ctx.fillStyle = '#0f172a';
+      ctx.font = '700 15px Inter, Arial, sans-serif';
+      ctx.fillText('LATIN PRODUCTS S.A.S.', P + 242, y + 20);
+      ctx.fillStyle = '#334155';
+      ctx.font = '500 13px Inter, Arial, sans-serif';
+      ctx.fillText('NIT: 800.225.074-3', P + 242, y + 40);
+      ctx.fillText('RESPONSABLE DE IVA', P + 242, y + 58);
+      ctx.fillText('TELÉFONO: 3844090', P + 242, y + 76);
+      ctx.fillText('DIRECCIÓN: CARRERA 39 14-62 ACOPI - YUMBO', P + 242, y + 94);
+      ctx.fillText('ACTIVIDAD ECONÓMICA CIIU: 2023', P + 242, y + 112);
+
+      // Right header: QR (best-effort with anonymous CORS + crisp vector fallback)
+      const qrBoxX = W - P - 335;
+      ctx.strokeStyle = '#cbd5e1';
+      ctx.lineWidth = 1.5;
+      ctx.strokeRect(qrBoxX, y, 92, 92);
+      // Draw deterministic geometric QR-style placeholder in case offline/CORS blocks external image
+      const drawQrFinder = (fx: number, fy: number) => {
+        ctx.fillStyle = '#0c2340';
+        ctx.fillRect(fx, fy, 20, 20);
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(fx + 3, fy + 3, 14, 14);
+        ctx.fillStyle = '#0c2340';
+        ctx.fillRect(fx + 6, fy + 6, 8, 8);
+      };
+      drawQrFinder(qrBoxX + 8, y + 8);
+      drawQrFinder(qrBoxX + 64, y + 8);
+      drawQrFinder(qrBoxX + 8, y + 64);
+      ctx.fillStyle = '#0c2340';
+      for (let r = 0; r < 5; r++) {
+        for (let c = 0; c < 5; c++) {
+          if ((r + c + (order.id?.length || 0)) % 2 === 0) {
+            ctx.fillRect(qrBoxX + 34 + c * 6, y + 34 + r * 6, 4, 4);
+          }
+        }
+      }
+
+      await new Promise<void>((resolve) => {
+        const img = new Image();
+        img.crossOrigin = 'anonymous';
+        const timer = setTimeout(() => resolve(), 1500);
+        img.onload = () => {
+          clearTimeout(timer);
+          try {
+            ctx.fillStyle = '#ffffff';
+            ctx.fillRect(qrBoxX + 2, y + 2, 88, 88);
+            ctx.drawImage(img, qrBoxX + 4, y + 4, 84, 84);
+          } catch {}
+          resolve();
+        };
+        img.onerror = () => {
+          clearTimeout(timer);
+          resolve();
+        };
+        img.src = `https://api.qrserver.com/v1/create-qr-code/?size=96x96&data=${encodeURIComponent(`LP-${order.id}`)}`;
+      });
+
+      // Date box
+      const { day, month, year } = parseOrderDateDayMonthYear(order.date);
+      const dateBoxX = W - P - 228;
+      ctx.strokeStyle = '#64748b';
+      ctx.lineWidth = 1.5;
+      ctx.fillStyle = '#f1f5f9';
+      ctx.fillRect(dateBoxX, y, 228, 24);
+      ctx.strokeRect(dateBoxX, y, 228, 72);
+      ctx.beginPath();
+      ctx.moveTo(dateBoxX, y + 24);
+      ctx.lineTo(dateBoxX + 228, y + 24);
+      ctx.moveTo(dateBoxX, y + 44);
+      ctx.lineTo(dateBoxX + 228, y + 44);
+      ctx.moveTo(dateBoxX + 76, y + 24);
+      ctx.lineTo(dateBoxX + 76, y + 72);
+      ctx.moveTo(dateBoxX + 152, y + 24);
+      ctx.lineTo(dateBoxX + 152, y + 72);
+      ctx.stroke();
+
+      ctx.fillStyle = '#0f172a';
+      ctx.textAlign = 'center';
+      ctx.font = '700 11px Inter, Arial, sans-serif';
+      ctx.fillText('FECHA EMISIÓN', dateBoxX + 114, y + 16);
+      ctx.font = '700 10px Inter, Arial, sans-serif';
+      ctx.fillText('DÍA', dateBoxX + 38, y + 38);
+      ctx.fillText('MES', dateBoxX + 114, y + 38);
+      ctx.fillText('AÑO', dateBoxX + 190, y + 38);
+      ctx.font = '700 14px monospace';
+      ctx.fillText(day, dateBoxX + 38, y + 63);
+      ctx.fillText(month, dateBoxX + 114, y + 63);
+      ctx.fillText(year, dateBoxX + 190, y + 63);
+
+      // Ref Banner
+      ctx.textAlign = 'right';
+      ctx.fillStyle = '#64748b';
+      ctx.font = '700 10px monospace';
+      ctx.fillText('COMPROBANTE DE PEDIDO ELECTRÓNICO', W - P, y + 96);
+      ctx.fillStyle = '#0c2340';
+      ctx.font = '900 19px Inter, Arial, sans-serif';
+      ctx.fillText(`REF: ${order.id}`, W - P, y + 118);
+
+      // Divider
+      y += 136;
+      ctx.strokeStyle = '#cbd5e1';
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.moveTo(P, y);
+      ctx.lineTo(W - P, y);
+      ctx.stroke();
+
+      // 2. Employee Info Box
+      y += 18;
+      ctx.strokeStyle = '#64748b';
+      ctx.lineWidth = 1.5;
+      ctx.strokeRect(P, y, W - P * 2, 102);
+      const midX = P + Math.floor((W - P * 2) * 0.57);
+      ctx.beginPath();
+      ctx.moveTo(midX, y + 10);
+      ctx.lineTo(midX, y + 92);
+      ctx.stroke();
+
+      ctx.textAlign = 'left';
+      const drawKV = (x: number, ky: number, label: string, val: string, boldVal = false) => {
+        ctx.fillStyle = '#475569';
+        ctx.font = '700 12px Inter, Arial, sans-serif';
+        ctx.fillText(label, x, ky);
+        const lw = ctx.measureText(label + ' ').width;
+        ctx.fillStyle = '#0f172a';
+        ctx.font = boldVal ? '800 13px Inter, Arial, sans-serif' : '600 13px Inter, Arial, sans-serif';
+        ctx.fillText(fitText(val, midX - x - lw - 24), x + lw, ky);
+      };
+
+      drawKV(P + 16, y + 24, 'EMPLEADO / BENEFICIARIO:', String(order.employee || '').toUpperCase(), true);
+      drawKV(P + 16, y + 46, 'CÉDULA DE CIUDADANÍA:', String(order.cedula || 'N/A'), true);
+      drawKV(P + 16, y + 68, 'DIRECCIÓN:', 'INSTALACIONES PRINCIPALES - YUMBO');
+      drawKV(P + 16, y + 90, 'CIUDAD:', 'YUMBO, VALLE DEL CAUCA');
+
+      const rx = midX + 18;
+      const drawKVR = (ky: number, label: string, val: string) => {
+        ctx.fillStyle = '#475569';
+        ctx.font = '700 12px Inter, Arial, sans-serif';
+        ctx.fillText(label, rx, ky);
+        const lw = ctx.measureText(label + ' ').width;
+        ctx.fillStyle = '#0f172a';
+        ctx.font = '600 12px Inter, Arial, sans-serif';
+        ctx.fillText(fitText(val, W - P - rx - lw - 12), rx + lw, ky);
+      };
+      drawKVR(y + 24, 'VENDEDOR:', 'LATIN PRODUCTS S.A.S.');
+      drawKVR(y + 46, 'MÉTODO DE PAGO:', 'COMPRA DE EMPLEADO (CRÉDITO)');
+      drawKVR(y + 68, 'MEDIO DE PAGO:', 'DESCUENTO DIRECTO DE NÓMINA');
+      drawKVR(y + 90, 'ESTADO:', 'APROBADO / REGISTRADO');
+
+      // 3. Products Table
+      y += 122;
+      const tableW = W - P * 2;
+      const cols = [
+        { label: '#', w: 46, align: 'center' as const },
+        { label: 'CÓDIGO', w: 112, align: 'left' as const },
+        { label: 'EAN', w: 158, align: 'left' as const },
+        { label: 'CANT', w: 78, align: 'center' as const },
+        { label: 'DESCRIPCIÓN', w: 382, align: 'left' as const },
+        { label: '%IMP', w: 66, align: 'center' as const },
+        { label: 'VALOR UNIT.', w: 122, align: 'right' as const },
+        { label: '%DTO', w: 66, align: 'center' as const },
+        { label: 'VALOR TOTAL', w: tableW - (46 + 112 + 158 + 78 + 382 + 66 + 122 + 66), align: 'right' as const }
+      ];
+
+      ctx.fillStyle = '#f1f5f9';
+      ctx.fillRect(P, y, tableW, tableHeaderH);
+      ctx.strokeStyle = '#64748b';
+      ctx.lineWidth = 1.2;
+      ctx.strokeRect(P, y, tableW, tableHeaderH);
+
+      let cx = P;
+      ctx.fillStyle = '#0f172a';
+      ctx.font = '700 11px Inter, Arial, sans-serif';
+      for (const col of cols) {
+        if (cx > P) {
+          ctx.beginPath();
+          ctx.moveTo(cx, y);
+          ctx.lineTo(cx, y + tableHeaderH);
+          ctx.stroke();
+        }
+        ctx.textAlign = col.align;
+        const tx = col.align === 'center' ? cx + col.w / 2 : col.align === 'right' ? cx + col.w - 8 : cx + 8;
+        ctx.fillText(col.label, tx, y + 22);
+        cx += col.w;
+      }
+
+      y += tableHeaderH;
+      items.forEach((it, idx) => {
+        const eanStr = resolveDisplayEan(it, products);
+        ctx.fillStyle = idx % 2 === 1 ? '#f8fafc' : '#ffffff';
+        ctx.fillRect(P, y, tableW, rowH);
+        ctx.strokeStyle = '#64748b';
+        ctx.strokeRect(P, y, tableW, rowH);
+
+        const vals = [
+          String(idx + 1),
+          String(it.code || 'ASE-000').toUpperCase(),
+          eanStr,
+          Number(it.qty || 0).toFixed(2),
+          String(it.name || '').toUpperCase(),
+          '19%',
+          fmt(it.price || 0),
+          '0.0%',
+          fmt((it.price || 0) * (it.qty || 0))
+        ];
+
+        let rxCol = P;
+        cols.forEach((col, cIdx) => {
+          if (rxCol > P) {
+            ctx.beginPath();
+            ctx.moveTo(rxCol, y);
+            ctx.lineTo(rxCol, y + rowH);
+            ctx.stroke();
+          }
+          ctx.textAlign = col.align;
+          ctx.fillStyle = cIdx === 2 ? '#475569' : '#0f172a';
+          ctx.font = (cIdx === 4 || cIdx === 8) ? '700 12px Inter, Arial, sans-serif' : (cIdx === 1 || cIdx === 2 || cIdx === 3 || cIdx === 6) ? '600 12px monospace' : '500 12px Inter, Arial, sans-serif';
+          const tx = col.align === 'center' ? rxCol + col.w / 2 : col.align === 'right' ? rxCol + col.w - 8 : rxCol + 8;
+          ctx.fillText(fitText(vals[cIdx], col.w - 14), tx, y + 23);
+          rxCol += col.w;
+        });
+
+        y += rowH;
+      });
+
+      // 4. Value in letters + Totals Box
+      y += 22;
+      const leftW = Math.floor(tableW * 0.56);
+      const rightX = P + leftW + 20;
+      const rightW = tableW - leftW - 20;
+
+      // Left: Valor en letras + Observaciones
+      ctx.fillStyle = '#f8fafc';
+      ctx.fillRect(P, y, leftW, 66);
+      ctx.strokeStyle = '#64748b';
+      ctx.strokeRect(P, y, leftW, 66);
+      ctx.textAlign = 'left';
+      ctx.fillStyle = '#64748b';
+      ctx.font = '700 10px Inter, Arial, sans-serif';
+      ctx.fillText('VALOR EN LETRAS:', P + 12, y + 18);
+      ctx.fillStyle = '#0f172a';
+      ctx.font = '700 12px Inter, Arial, sans-serif';
+      const letrasLines = wrapLines(numeroALetras(order.total).toUpperCase(), leftW - 24);
+      letrasLines.slice(0, 2).forEach((ln, li) => ctx.fillText(ln, P + 12, y + 37 + li * 16));
+
+      ctx.strokeRect(P, y + 76, leftW, 88);
+      ctx.fillStyle = '#1e293b';
+      ctx.font = '700 10px Inter, Arial, sans-serif';
+      ctx.fillText('OBSERVACIONES Y COMPROMISO:', P + 12, y + 94);
+      ctx.fillStyle = '#334155';
+      ctx.font = '400 10.5px Inter, Arial, sans-serif';
+      const obsText = 'Este es un comprobante de pedido oficial e interno autorizado por el empleado. Por medio de este documento, el empleado acepta el descuento por nómina del valor total neto arriba detallado.';
+      wrapLines(obsText, leftW - 24).slice(0, 4).forEach((ln, li) => ctx.fillText(ln, P + 12, y + 111 + li * 14));
+
+      // Right: Totals Table
+      const totRows: { label: string; val: string; dark?: boolean }[] = [
+        { label: 'VR BRUTO:', val: fmt(order.subtotal) },
+        { label: 'DESCUENTO:', val: '$ 0' },
+        { label: 'SUBTOTAL:', val: fmt(order.subtotal) },
+        { label: 'IMPUESTO (IVA 19%):', val: fmt(order.iva) },
+        { label: 'VALOR A PAGAR:', val: fmt(order.total), dark: true }
+      ];
+      let ty = y;
+      totRows.forEach(tr => {
+        const th = tr.dark ? 40 : 31;
+        ctx.fillStyle = tr.dark ? '#0c2340' : '#ffffff';
+        ctx.fillRect(rightX, ty, rightW, th);
+        ctx.strokeStyle = '#64748b';
+        ctx.strokeRect(rightX, ty, rightW, th);
+        ctx.beginPath();
+        ctx.moveTo(rightX + rightW / 2, ty);
+        ctx.lineTo(rightX + rightW / 2, ty + th);
+        ctx.stroke();
+
+        ctx.fillStyle = tr.dark ? '#ffffff' : '#0f172a';
+        ctx.textAlign = 'left';
+        ctx.font = tr.dark ? '900 13px Inter, Arial, sans-serif' : '700 12px Inter, Arial, sans-serif';
+        ctx.fillText(tr.label, rightX + 10, ty + (tr.dark ? 25 : 20));
+        ctx.textAlign = 'right';
+        ctx.font = tr.dark ? '900 15px monospace' : '600 13px monospace';
+        ctx.fillText(tr.val, rightX + rightW - 10, ty + (tr.dark ? 25 : 20));
+        ty += th;
+      });
+
+      // 5. Signatures & Legal Footer
+      y += 224;
+      ctx.strokeStyle = '#64748b';
+      ctx.lineWidth = 1.5;
+      const sigW = 360;
+      ctx.beginPath();
+      ctx.moveTo(P + 80, y);
+      ctx.lineTo(P + 80 + sigW, y);
+      ctx.moveTo(W - P - 80 - sigW, y);
+      ctx.lineTo(W - P - 80, y);
+      ctx.stroke();
+
+      ctx.textAlign = 'center';
+      ctx.fillStyle = '#334155';
+      ctx.font = '700 11px Inter, Arial, sans-serif';
+      ctx.fillText('FIRMA DE EMPLEADO (BENEFICIARIO)', P + 80 + sigW / 2, y + 18);
+      ctx.font = '500 10.5px monospace';
+      ctx.fillText(`C.C. ${order.cedula || 'N/A'}`, P + 80 + sigW / 2, y + 34);
+
+      ctx.font = '700 11px Inter, Arial, sans-serif';
+      ctx.fillText('AUTORIZADO Y AUDITADO POR', W - P - 80 - sigW / 2, y + 18);
+      ctx.font = '500 10.5px monospace';
+      ctx.fillText('LATIN PRODUCTS S.A.S. - TALENTO HUMANO / LOGÍSTICA', W - P - 80 - sigW / 2, y + 34);
+
+      y += 58;
+      ctx.strokeStyle = '#e2e8f0';
+      ctx.beginPath();
+      ctx.moveTo(P, y);
+      ctx.lineTo(W - P, y);
+      ctx.stroke();
+      ctx.fillStyle = '#64748b';
+      ctx.font = '600 10px Inter, Arial, sans-serif';
+      ctx.fillText('ACTIVIDAD ECONÓMICA CIIU 2023. TRIBUTAMOS EN YUMBO ACTIVIDAD INDUSTRIAL ICA 102-97 A LA TARIFA 7 X 1000.', W / 2, y + 20);
+      ctx.fillText('ESTE COMPROBANTE DE VENTA DE CONTROL INTERNO GOZA DE PLENA VALIDEZ · GENERADO POR SISTEMALOG PARA LATIN PRODUCTS S.A.S.', W / 2, y + 36);
+
+      // Resize cleanly if calculated H had extra whitespace
+      const usedH = y + 58;
+      const finalCanvas = document.createElement('canvas');
+      finalCanvas.width = W;
+      finalCanvas.height = usedH;
+      const fctx = finalCanvas.getContext('2d');
+      if (fctx) {
+        fctx.drawImage(canvas, 0, 0, W, usedH, 0, 0, W, usedH);
+      }
+
+      const dataUrl = (fctx ? finalCanvas : canvas).toDataURL('image/png');
+      const link = document.createElement('a');
+      link.href = dataUrl;
+      link.download = `comprobante_${order.id}.png`;
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      setPrintChoiceOrder(null);
+      triggerToast('¡Comprobante guardado en PNG con éxito!', 'success');
+    } catch (err: any) {
+      triggerToast(`Error al generar imagen PNG: ${err?.message || 'Error'}`, 'error');
+    } finally {
+      setIsGeneratingPng(false);
+    }
+  };
+
+  const handlePrintAdminOrder = (order: Order) => {
+    setPrintChoiceOrder(order);
   };
 
   const handlePrintReport = () => {
@@ -1289,14 +1787,14 @@ export default function PedidosModule({
 
     if (type === 'orders') {
       rows = [
-        ['ID Pedido', 'Fecha', 'Cédula', 'Empleado', 'Código Producto', 'Descripción', 'Categoría', 'Cantidad', 'Precio Unit. Base', 'IVA 19%', 'Total Línea', 'Total Pedido']
+        ['ID Pedido', 'Fecha', 'Cédula', 'Empleado', 'Código Producto', 'EAN', 'Descripción', 'Categoría', 'Cantidad', 'Precio Unit. Base', 'IVA 19%', 'Total Línea', 'Total Pedido']
       ];
       orders.forEach(o => {
         o.items.forEach(it => {
           const uIva = it.price * IVA_RATE;
           const uTot = it.price * (1 + IVA_RATE);
           rows.push([
-            o.id, o.date, o.cedula, o.employee, it.code || '', it.name, it.category || '', it.qty, it.price, uIva, uTot * it.qty, o.total
+            o.id, o.date, o.cedula, o.employee, it.code || '', resolveDisplayEan(it, products), it.name, it.category || '', it.qty, it.price, uIva, uTot * it.qty, o.total
           ]);
         });
       });
@@ -2185,20 +2683,23 @@ export default function PedidosModule({
               </div>
 
               {/* Interaction controllers */}
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
                 <button
                   type="button"
-                  onClick={() => {
-                    document.body.classList.add('print-receipt-mode');
-                    setTimeout(() => {
-                      window.print();
-                      document.body.classList.remove('print-receipt-mode');
-                    }, 100);
-                  }}
+                  onClick={() => setPrintChoiceOrder(lastSubmittedOrder)}
                   className="py-3 bg-slate-950 hover:bg-slate-900 border border-slate-800 rounded-lg text-white font-mono text-xs uppercase transition-all flex items-center justify-center gap-1.5 cursor-pointer"
                 >
                   <Printer className="w-3.5 h-3.5 text-orange-400" />
-                  Imprimir Comprobante
+                  Imprimir / Guardar
+                </button>
+                <button
+                  type="button"
+                  disabled={isGeneratingPng}
+                  onClick={() => downloadOrderReceiptPng(lastSubmittedOrder)}
+                  className="py-3 bg-sky-950/50 hover:bg-sky-900/50 border border-sky-500/40 rounded-lg text-sky-300 font-mono text-xs uppercase transition-all flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
+                >
+                  <ImageIcon className="w-3.5 h-3.5 text-sky-400" />
+                  {isGeneratingPng ? 'Generando...' : 'Guardar en PNG'}
                 </button>
                 <button
                   type="button"
@@ -2500,6 +3001,27 @@ TOTAL PAGAR:        ${fmt(lastSubmittedOrder.total)}
                   </div>
 
                   <div className="space-y-1.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <label className="text-[11px] text-slate-400 font-mono">EAN / Código de Barras</label>
+                      <button
+                        type="button"
+                        onClick={() => setPEan(buildStandardEan13(pId || Date.now(), pCode))}
+                        className="text-[10px] font-mono text-orange-400 hover:text-orange-300 underline cursor-pointer"
+                      >
+                        Auto-generar EAN-13
+                      </button>
+                    </div>
+                    <input
+                      type="text"
+                      maxLength={14}
+                      placeholder={`Ej: 7701008800101 (Auto: ${buildStandardEan13(pId || Date.now(), pCode)})`}
+                      value={pEan}
+                      onChange={(e) => setPEan(e.target.value.replace(/[^0-9A-Za-z-]/g, '').slice(0, 14))}
+                      className="w-full bg-slate-950 border border-slate-850 p-2.5 rounded text-xs text-white outline-none font-mono"
+                    />
+                  </div>
+
+                  <div className="space-y-1.5">
                     <label className="text-[11px] text-slate-400 font-mono">Nombre de Producto</label>
                     <input
                       type="text"
@@ -2680,7 +3202,11 @@ TOTAL PAGAR:        ${fmt(lastSubmittedOrder.total)}
                             className="w-12 h-12 object-cover rounded bg-slate-950 border border-slate-850"
                           />
                           <div className="flex-1 min-w-0 font-mono text-[11px]">
-                            {p.code && <span className="text-slate-500 block">#{p.code}</span>}
+                            <span className="text-slate-500 block">
+                              {p.code ? `#${p.code}` : ''}
+                              {p.code ? ' · ' : ''}
+                              EAN: {resolveDisplayEan(p, products)}
+                            </span>
                             <h5 className="font-sans font-bold text-slate-100 truncate uppercase">{p.name}</h5>
                             <span className="text-orange-400 block font-semibold mt-0.5">{fmt(p.price)} (c/IVA: {fmt(p.price * (1 + IVA_RATE))})</span>
                             <span className="text-slate-500 text-[10px] uppercase block mt-0.5">Cat: {p.category || '-'}</span>
@@ -3239,30 +3765,16 @@ TOTAL PAGAR:        ${fmt(lastSubmittedOrder.total)}
                     </thead>
                     <tbody>
                       <tr className="font-mono font-bold text-[9px]">
-                        <td className="border border-gray-400 py-1">
-                          {(() => {
-                            try {
-                              const d = new Date(activePrintOrder.date);
-                              return !isNaN(d.getTime()) ? String(d.getDate()) : activePrintOrder.date.split(',')[0].split('/')[1] || '';
-                            } catch(e) { return ''; }
-                          })()}
-                        </td>
-                        <td className="border border-gray-400 py-1">
-                          {(() => {
-                            try {
-                              const d = new Date(activePrintOrder.date);
-                              return !isNaN(d.getTime()) ? String(d.getMonth() + 1) : activePrintOrder.date.split(',')[0].split('/')[0] || '';
-                            } catch(e) { return ''; }
-                          })()}
-                        </td>
-                        <td className="border border-gray-400 py-1">
-                          {(() => {
-                            try {
-                              const d = new Date(activePrintOrder.date);
-                              return !isNaN(d.getTime()) ? String(d.getFullYear()) : activePrintOrder.date.split(',')[0].split('/')[2] || '';
-                            } catch(e) { return ''; }
-                          })()}
-                        </td>
+                        {(() => {
+                          const parsedDate = parseOrderDateDayMonthYear(activePrintOrder.date);
+                          return (
+                            <>
+                              <td className="border border-gray-400 py-1">{parsedDate.day}</td>
+                              <td className="border border-gray-400 py-1">{parsedDate.month}</td>
+                              <td className="border border-gray-400 py-1">{parsedDate.year}</td>
+                            </>
+                          );
+                        })()}
                       </tr>
                     </tbody>
                   </table>
@@ -3312,8 +3824,7 @@ TOTAL PAGAR:        ${fmt(lastSubmittedOrder.total)}
             </thead>
             <tbody>
               {activePrintOrder.items.map((it, idx) => {
-                // generate elegant Colombian style EAN code derived from product ID
-                const calculatedEan = `77010088${String(it.id).padStart(5, '0')}`;
+                const calculatedEan = resolveDisplayEan(it, products);
                 return (
                   <tr key={it.id || idx} className="hover:bg-gray-50 uppercase">
                     <td className="border border-gray-400 p-2 text-center font-mono">{idx + 1}</td>
@@ -3595,6 +4106,69 @@ TOTAL PAGAR:        ${fmt(lastSubmittedOrder.total)}
           </div>
         </div>,
         document.body
+      )}
+
+      {/* Print vs PNG Choice Modal */}
+      {printChoiceOrder && (
+        <div className="fixed inset-0 z-[1000] bg-slate-950/80 backdrop-blur-sm flex items-center justify-center p-4 print:hidden">
+          <div className="bg-slate-900 border border-slate-700 rounded-2xl max-w-md w-full p-6 space-y-5 shadow-2xl">
+            <div className="flex items-start justify-between gap-3 border-b border-slate-800 pb-3">
+              <div>
+                <h3 className="text-sm font-bold font-mono uppercase text-white flex items-center gap-2">
+                  <Printer className="w-4 h-4 text-orange-400" />
+                  Imprimir o Guardar Comprobante
+                </h3>
+                <p className="text-[11px] font-mono text-slate-400 mt-1 uppercase truncate">
+                  {printChoiceOrder.employee} · {printChoiceOrder.id}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setPrintChoiceOrder(null)}
+                className="p-1 rounded-lg bg-slate-950 border border-slate-800 text-slate-400 hover:text-white cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <button
+                type="button"
+                onClick={() => triggerOrderPaperPrint(printChoiceOrder)}
+                className="p-4 rounded-xl bg-slate-950 hover:bg-slate-800 border border-orange-500/40 text-left space-y-2 transition-all cursor-pointer group"
+              >
+                <div className="w-9 h-9 rounded-lg bg-orange-500/15 border border-orange-500/30 flex items-center justify-center text-orange-400 group-hover:scale-105 transition-transform">
+                  <Printer className="w-5 h-5" />
+                </div>
+                <div className="text-xs font-bold font-mono uppercase text-white">Imprimir (PDF / Papel)</div>
+                <p className="text-[10px] text-slate-400">Abre el diálogo de impresión o guardado en PDF.</p>
+              </button>
+
+              <button
+                type="button"
+                disabled={isGeneratingPng}
+                onClick={() => downloadOrderReceiptPng(printChoiceOrder)}
+                className="p-4 rounded-xl bg-slate-950 hover:bg-slate-800 border border-sky-500/40 text-left space-y-2 transition-all cursor-pointer group disabled:opacity-50"
+              >
+                <div className="w-9 h-9 rounded-lg bg-sky-500/15 border border-sky-500/30 flex items-center justify-center text-sky-400 group-hover:scale-105 transition-transform">
+                  <ImageIcon className="w-5 h-5" />
+                </div>
+                <div className="text-xs font-bold font-mono uppercase text-white">
+                  {isGeneratingPng ? 'Generando PNG...' : 'Guardar en PNG'}
+                </div>
+                <p className="text-[10px] text-slate-400">Descarga el comprobante completo como imagen PNG.</p>
+              </button>
+            </div>
+
+            <button
+              type="button"
+              onClick={() => setPrintChoiceOrder(null)}
+              className="w-full py-2 rounded-lg bg-slate-950 hover:bg-slate-800 border border-slate-800 text-slate-400 text-[11px] font-mono uppercase cursor-pointer"
+            >
+              Cancelar
+            </button>
+          </div>
+        </div>
       )}
 
     </div>
