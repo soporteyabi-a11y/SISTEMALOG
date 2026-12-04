@@ -355,20 +355,86 @@ const SEED_PRODUCTS: Product[] = [
   { id: 108, code: 'SAL-001', name: 'Salsa de Tomate LP 400g', price: 3781, category: 'Salsas', active: true, image: 'https://images.unsplash.com/photo-1528448868065-b56befc9b3b1?auto=format&fit=crop&q=80&w=200' },
 ];
 
+const ORDERED_CATALOG_CATEGORIES = [
+  'Detergentes',
+  'Jabones',
+  'Limpiapisos',
+  'Suavizantes y Ropa',
+  'Ambientadores y Citronela',
+  'Desmanchadores y Multiusos',
+  'Pastillas Sanitarias',
+];
+
+const resolveCatalogCategory = (p: Partial<Product> | null | undefined): string => {
+  if (!p) return 'Otros';
+  const rawCat = String(p.category || '').trim();
+  const normCat = rawCat.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+  const normName = String(p.name || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+
+  const isGenericCat =
+    !normCat ||
+    normCat === 'liquido' ||
+    normCat === 'liquidos' ||
+    normCat === 'solido' ||
+    normCat === 'solidos' ||
+    normCat === 'general' ||
+    normCat === 'aseo';
+
+  if (!isGenericCat) {
+    if (normCat === 'detergente' || normCat === 'detergentes') return 'Detergentes';
+    if (normCat === 'jabon' || normCat === 'jabones') return 'Jabones';
+    if (normCat === 'limpiapisos' || normCat === 'limpia pisos') return 'Limpiapisos';
+    if (normCat === 'suavizante' || normCat === 'suavizantes' || normCat === 'suavizantes y ropa') return 'Suavizantes y Ropa';
+    if (normCat === 'ambientador' || normCat === 'ambientadores' || normCat === 'ambientadores y citronela') return 'Ambientadores y Citronela';
+    if (normCat === 'desmanchador' || normCat === 'desmanchadores' || normCat === 'desmanchadores y multiusos') return 'Desmanchadores y Multiusos';
+    if (normCat === 'pastillas sanitarias' || normCat === 'sanitarios') return 'Pastillas Sanitarias';
+    return rawCat;
+  }
+
+  if (/\bdet\b|detergente/.test(normName)) return 'Detergentes';
+  if (/limpia\s*pisos|limpiapisos/.test(normName)) return 'Limpiapisos';
+  if (/jabon|lavaloza/.test(normName)) return 'Jabones';
+  if (/suavizante|pre\s*planchado|planchado/.test(normName)) return 'Suavizantes y Ropa';
+  if (/ambientador|citronela/.test(normName)) return 'Ambientadores y Citronela';
+  if (/desmanchador|arranca\s*grasa|desengrasante|limpia\s*vidrios|lustrador|multiusos/.test(normName)) return 'Desmanchadores y Multiusos';
+  if (/pasta\s*desinf|sanit/.test(normName)) return 'Pastillas Sanitarias';
+
+  return rawCat ? rawCat.charAt(0).toUpperCase() + rawCat.slice(1).toLowerCase() : 'Otros';
+};
+
+const sortCategoryNames = (cats: string[]): string[] => {
+  return [...cats].sort((a, b) => {
+    const idxA = ORDERED_CATALOG_CATEGORIES.indexOf(a);
+    const idxB = ORDERED_CATALOG_CATEGORIES.indexOf(b);
+    if (idxA !== -1 && idxB !== -1) return idxA - idxB;
+    if (idxA !== -1) return -1;
+    if (idxB !== -1) return 1;
+    return a.localeCompare(b, 'es');
+  });
+};
+
 const getCategoryEmoji = (categoryName: string) => {
-  const norm = (categoryName || '').toLowerCase();
-  if (norm.includes('lácteo') || norm.includes('lacteo') || norm.includes('leche') || norm.includes('queso')) return '🥛';
+  const norm = (categoryName || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+  if (norm === 'todos') return '🗂️';
+  if (norm.includes('detergente')) return '🧴';
+  if (norm.includes('limpiapisos') || norm.includes('limpia pisos')) return '🧹';
+  if (norm.includes('jabon')) return '🧼';
+  if (norm.includes('suavizante') || norm.includes('planchado') || norm.includes('ropa')) return '👕';
+  if (norm.includes('ambientador') || norm.includes('citronela')) return '🌸';
+  if (norm.includes('desmanchador') || norm.includes('multiusos') || norm.includes('vidrio')) return '✨';
+  if (norm.includes('pastilla') || norm.includes('sanit') || norm.includes('solido')) return '🟦';
+  if (norm.includes('lacteo') || norm.includes('leche') || norm.includes('queso')) return '🥛';
   if (norm.includes('grano') || norm.includes('arroz') || norm.includes('frijol') || norm.includes('lenteja')) return '🌾';
   if (norm.includes('carne') || norm.includes('pollo') || norm.includes('res') || norm.includes('cerdo') || norm.includes('embutido')) return '🥩';
-  if (norm.includes('aseo') || norm.includes('limpieza') || norm.includes('jabón') || norm.includes('jabon') || norm.includes('detergente') || norm.includes('suavizante')) return '🧼';
+  if (norm.includes('aseo') || norm.includes('limpieza')) return '🧼';
   if (norm.includes('rancho') || norm.includes('despensa') || norm.includes('aceite')) return '🥫';
   if (norm.includes('bebida') || norm.includes('gaseosa') || norm.includes('jugo') || norm.includes('agua')) return '🥤';
   if (norm.includes('licor') || norm.includes('cerveza') || norm.includes('vino')) return '🍷';
   if (norm.includes('dulce') || norm.includes('galleta') || norm.includes('chocolate') || norm.includes('confite')) return '🍬';
-  if (norm.includes('pan') || norm.includes('panadería') || norm.includes('panaderia') || norm.includes('torta')) return '🍞';
+  if (norm.includes('pan') || norm.includes('torta')) return '🍞';
   if (norm.includes('desechable')) return '🍽️';
   if (norm.includes('verdura') || norm.includes('fruta')) return '🍎';
-  if (norm.includes('café') || norm.includes('cafe') || norm.includes('cafetería') || norm.includes('cafeteria')) return '☕';
+  if (norm.includes('cafe') || norm.includes('cafeteria')) return '☕';
   if (norm.includes('salsa')) return '🥫';
   return '📦';
 };
@@ -969,11 +1035,12 @@ export default function PedidosModule({
 
   // Cart operations
   const handleAddToCart = (p: Product) => {
+    const resolvedCat = resolveCatalogCategory(p);
     const existing = cart.find(item => item.id === p.id);
     if (existing) {
       setCart(cart.map(item => item.id === p.id ? { ...item, qty: item.qty + 1 } : item));
     } else {
-      setCart([...cart, { id: p.id, code: p.code, ean: p.ean, name: p.name, price: p.price, category: p.category, image: p.image, qty: 1 }]);
+      setCart([...cart, { id: p.id, code: p.code, ean: p.ean, name: p.name, price: p.price, category: resolvedCat, image: p.image, qty: 1 }]);
     }
     triggerToast(`"${p.name}" agregado al carrito`, 'success');
   };
@@ -1101,38 +1168,51 @@ export default function PedidosModule({
   // Access check state trigger
   const categoriesList = useMemo(() => {
     const safeProducts = Array.isArray(products) ? products : [];
-    return ['Todos', ...Array.from(new Set(safeProducts.map(p => p && p.category).filter(Boolean)))];
+    const activeCats = Array.from(
+      new Set(
+        safeProducts
+          .filter(p => p && p.active !== false)
+          .map(p => resolveCatalogCategory(p))
+          .filter(Boolean)
+      )
+    );
+    return ['Todos', ...sortCategoryNames(activeCats)];
   }, [products]);
 
   // Filter and Search Products
   const filteredProducts = useMemo(() => {
     const safeProducts = Array.isArray(products) ? products : [];
     if (!searchTerm.trim()) {
-      return safeProducts.filter(p => p && (filterCat === 'Todos' || p.category === filterCat) && p.active !== false);
+      return safeProducts.filter(p => p && (filterCat === 'Todos' || resolveCatalogCategory(p) === filterCat) && p.active !== false);
     }
     const cleanNorm = (str: string) => (str || '').toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "");
     const words = searchTerm.trim().split(/\s+/).map(cleanNorm).filter(Boolean);
     return safeProducts.filter(p => {
       if (!p) return false;
       const pAny = p as any;
-      const matchCat = filterCat === 'Todos' || p.category === filterCat;
-      const full = cleanNorm(`${p.name} ${p.code || ''} ${p.ean || ''} ${p.category || ''} ${pAny.description || ''}`);
+      const resolvedCat = resolveCatalogCategory(p);
+      const matchCat = filterCat === 'Todos' || resolvedCat === filterCat;
+      const full = cleanNorm(`${p.name} ${p.code || ''} ${p.ean || ''} ${resolvedCat} ${p.category || ''} ${pAny.description || ''}`);
       const matchSearch = words.every(w => full.includes(w));
       return matchSearch && matchCat && p.active !== false;
     });
   }, [products, searchTerm, filterCat]);
 
-  // Group products by category
+  // Group products by category in fixed logical order & alphabetical product order
   const groupedProducts = useMemo(() => {
-    const groups: Record<string, Product[]> = {};
+    const temp: Record<string, Product[]> = {};
     filteredProducts.forEach(p => {
-      const cat = p.category || 'General';
-      if (!groups[cat]) {
-        groups[cat] = [];
+      const cat = resolveCatalogCategory(p);
+      if (!temp[cat]) {
+        temp[cat] = [];
       }
-      groups[cat].push(p);
+      temp[cat].push(p);
     });
-    return groups;
+    const ordered: Record<string, Product[]> = {};
+    for (const cat of sortCategoryNames(Object.keys(temp))) {
+      ordered[cat] = [...temp[cat]].sort((a, b) => (a.name || '').localeCompare(b.name || '', 'es'));
+    }
+    return ordered;
   }, [filteredProducts]);
 
   // Admin Panel Filter and Search Products
@@ -1144,7 +1224,8 @@ export default function PedidosModule({
     return safeProducts.filter(p => {
       if (!p) return false;
       const pAny = p as any;
-      const full = cleanNorm(`${p.name} ${p.code || ''} ${p.ean || ''} ${p.category || ''} ${pAny.description || ''}`);
+      const resolvedCat = resolveCatalogCategory(p);
+      const full = cleanNorm(`${p.name} ${p.code || ''} ${p.ean || ''} ${resolvedCat} ${p.category || ''} ${pAny.description || ''}`);
       return words.every(w => full.includes(w));
     });
   }, [products, adminProductSearch]);
@@ -1293,7 +1374,7 @@ export default function PedidosModule({
     setPEan(p.ean || '');
     setPName(p.name);
     setPPrice(p.price);
-    setPCat(p.category || '');
+    setPCat(resolveCatalogCategory(p));
     setPActive(p.active);
     if (p.image?.startsWith('data:image')) {
       setLocalImgFile(p.image);
@@ -2430,11 +2511,9 @@ export default function PedidosModule({
                                       }`}
                                       loading="lazy"
                                     />
-                                    {p.category && (
-                                      <span className="absolute top-2 left-2 text-[10px] uppercase font-mono font-bold bg-orange-500/95 text-slate-950 px-2 py-0.5 rounded shadow-sm">
-                                        {p.category}
-                                      </span>
-                                    )}
+                                    <span className="absolute top-2 left-2 text-[10px] uppercase font-mono font-bold bg-orange-500/95 text-slate-950 px-2 py-0.5 rounded shadow-sm">
+                                      {resolveCatalogCategory(p)}
+                                    </span>
                                     <span className="absolute top-2 right-2 p-1.5 rounded-lg bg-slate-950/75 text-white border border-slate-700/70 opacity-85 group-hover:opacity-100 group-hover:bg-orange-500 group-hover:text-slate-950 group-hover:border-orange-400 transition-all shadow-sm">
                                       <ZoomIn className="w-3.5 h-3.5" />
                                     </span>
@@ -3075,11 +3154,18 @@ TOTAL PAGAR:        ${fmt(lastSubmittedOrder.total)}
                     <label className="text-[11px] text-slate-400 font-mono">Categoría</label>
                     <input
                       type="text"
-                      placeholder="Ej: Lácteos, Granos, Aseo"
+                      list="pedidos-categories-list"
+                      placeholder="Ej: Detergentes, Jabones, Limpiapisos..."
                       value={pCat}
                       onChange={(e) => setPCat(e.target.value)}
                       className="w-full bg-slate-950 border border-slate-850 p-2.5 rounded text-xs text-white outline-none"
                     />
+                    <datalist id="pedidos-categories-list">
+                      {ORDERED_CATALOG_CATEGORIES.map(c => (
+                        <option key={c} value={c} />
+                      ))}
+                      <option value="Otros" />
+                    </datalist>
                   </div>
 
                   {/* Image Loader with Drag and Drop Support */}
@@ -3234,7 +3320,7 @@ TOTAL PAGAR:        ${fmt(lastSubmittedOrder.total)}
                             </span>
                             <h5 className="font-sans font-bold text-slate-100 truncate uppercase">{p.name}</h5>
                             <span className="text-orange-400 block font-semibold mt-0.5">{fmt(p.price)} (c/IVA: {fmt(p.price * (1 + IVA_RATE))})</span>
-                            <span className="text-slate-500 text-[10px] uppercase block mt-0.5">Cat: {p.category || '-'}</span>
+                            <span className="text-slate-500 text-[10px] uppercase block mt-0.5">Cat: {resolveCatalogCategory(p)}</span>
                           </div>
 
                           {/* Quick Actions */}
@@ -4212,11 +4298,9 @@ TOTAL PAGAR:        ${fmt(lastSubmittedOrder.total)}
                 alt={zoomProduct.name}
                 className="max-h-[52vh] w-full object-contain drop-shadow-[0_24px_30px_rgba(15,23,42,0.45)] transition-transform duration-300 hover:scale-105"
               />
-              {zoomProduct.category && (
-                <span className="absolute top-3 left-3 text-[10px] uppercase font-mono font-bold bg-orange-500 text-slate-950 px-2.5 py-1 rounded shadow">
-                  {zoomProduct.category}
-                </span>
-              )}
+              <span className="absolute top-3 left-3 text-[10px] uppercase font-mono font-bold bg-orange-500 text-slate-950 px-2.5 py-1 rounded shadow">
+                {resolveCatalogCategory(zoomProduct)}
+              </span>
               <button
                 type="button"
                 onClick={() => setZoomProduct(null)}
