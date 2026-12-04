@@ -10,7 +10,7 @@ import {
   Plus, CheckCircle2, FileSpreadsheet, Printer, Download, Sparkles, 
   Lock, Unlock, LogIn, LogOut, ArrowLeft, RefreshCw, Calendar, 
   User, CreditCard, ChevronRight, ChevronDown, ShoppingCart, Percent, Heart, AlertTriangle,
-  Copy, ExternalLink, Share2, Check, Cloud, Database, ShieldCheck, Image as ImageIcon, X
+  Copy, ExternalLink, Share2, Check, Cloud, Database, ShieldCheck, Image as ImageIcon, X, ZoomIn
 } from 'lucide-react';
 import * as XLSX from 'xlsx';
 import { saveToCloud, subscribeToCloud, forceRefreshFromCloud, loadFromCloud, getCloudStatus } from '../firebaseService';
@@ -509,6 +509,8 @@ export default function PedidosModule({
   const [orderToPrint, setOrderToPrint] = useState<Order | null>(null);
   const [printChoiceOrder, setPrintChoiceOrder] = useState<Order | null>(null);
   const [isGeneratingPng, setIsGeneratingPng] = useState(false);
+  const [zoomProduct, setZoomProduct] = useState<Product | null>(null);
+  const [pressedProductId, setPressedProductId] = useState<number | null>(null);
 
   // Notification messages
   const [toast, setToast] = useState<{ message: string; type: 'success' | 'error' | 'info' } | null>(null);
@@ -2399,22 +2401,45 @@ export default function PedidosModule({
                               const priceWithIva = p.price * (1 + IVA_RATE);
                               const fallbackImage = `https://images.unsplash.com/photo-1542838132-92c53300491e?auto=format&fit=crop&q=80&w=300?text=${encodeURIComponent(p.name)}`;
 
+                              const isPressed = pressedProductId === p.id;
                               return (
-                                <div key={p.id} className="bg-slate-900/40 border border-slate-850 rounded-xl overflow-hidden flex flex-col shadow-md hover:border-slate-800 transition-all">
-                                  <div className="aspect-[4/3] bg-slate-950 relative overflow-hidden">
+                                <div
+                                  key={p.id}
+                                  className={`group bg-slate-900/50 border rounded-xl overflow-hidden flex flex-col shadow-md transition-all duration-300 ease-out hover:-translate-y-1.5 hover:border-orange-500/60 hover:shadow-[0_18px_36px_-10px_rgba(249,115,22,0.28),0_12px_24px_rgba(0,0,0,0.65)] ${
+                                    isPressed
+                                      ? '-translate-y-1.5 border-orange-500/70 shadow-[0_18px_36px_-10px_rgba(249,115,22,0.38),0_12px_24px_rgba(0,0,0,0.65)]'
+                                      : 'border-slate-850'
+                                  }`}
+                                >
+                                  <div
+                                    role="button"
+                                    tabIndex={0}
+                                    onClick={() => setZoomProduct(p)}
+                                    onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); setZoomProduct(p); } }}
+                                    onTouchStart={() => setPressedProductId(p.id)}
+                                    onTouchEnd={() => setPressedProductId(null)}
+                                    onTouchCancel={() => setPressedProductId(null)}
+                                    title="Tocar o hacer clic para ver en relieve completo"
+                                    className="h-52 sm:h-56 bg-gradient-to-b from-white via-slate-50 to-slate-200/95 relative overflow-hidden p-3 flex items-center justify-center cursor-zoom-in select-none"
+                                  >
                                     <img
                                       src={p.image || fallbackImage}
                                       alt={p.name}
-                                      className="w-full h-full object-cover group-hover:scale-105 transition-all"
+                                      className={`w-full h-full object-contain transition-all duration-300 ease-out will-change-transform drop-shadow-[0_6px_12px_rgba(15,23,42,0.22)] group-hover:scale-110 group-hover:-translate-y-1.5 group-hover:drop-shadow-[0_20px_24px_rgba(15,23,42,0.45)] group-active:scale-110 group-active:-translate-y-1.5 ${
+                                        isPressed ? 'scale-110 -translate-y-1.5 drop-shadow-[0_22px_26px_rgba(249,115,22,0.42)]' : ''
+                                      }`}
                                       loading="lazy"
                                     />
                                     {p.category && (
-                                      <span className="absolute top-2 left-2 text-[10px] uppercase font-mono font-bold bg-orange-500 text-slate-950 px-2.5 py-1 rounded">
+                                      <span className="absolute top-2 left-2 text-[10px] uppercase font-mono font-bold bg-orange-500/95 text-slate-950 px-2 py-0.5 rounded shadow-sm">
                                         {p.category}
                                       </span>
                                     )}
+                                    <span className="absolute top-2 right-2 p-1.5 rounded-lg bg-slate-950/75 text-white border border-slate-700/70 opacity-85 group-hover:opacity-100 group-hover:bg-orange-500 group-hover:text-slate-950 group-hover:border-orange-400 transition-all shadow-sm">
+                                      <ZoomIn className="w-3.5 h-3.5" />
+                                    </span>
                                     {p.code && (
-                                      <span className="absolute bottom-2 left-2 text-[9px] uppercase font-mono bg-slate-950/80 border border-slate-850 text-slate-400 px-1.5 py-0.5 rounded">
+                                      <span className="absolute bottom-2 left-2 text-[9px] uppercase font-mono bg-slate-950/85 border border-slate-800 text-slate-200 px-1.5 py-0.5 rounded shadow-sm">
                                         Cod: {p.code}
                                       </span>
                                     )}
@@ -4167,6 +4192,97 @@ TOTAL PAGAR:        ${fmt(lastSubmittedOrder.total)}
             >
               Cancelar
             </button>
+          </div>
+        </div>
+      )}
+
+      {/* 3D Relief Product Preview Modal */}
+      {zoomProduct && (
+        <div
+          className="fixed inset-0 z-[1010] bg-slate-950/85 backdrop-blur-md flex items-center justify-center p-4 print:hidden animate-fade-in"
+          onClick={() => setZoomProduct(null)}
+        >
+          <div
+            className="bg-slate-900 border border-orange-500/40 rounded-2xl max-w-lg w-full overflow-hidden shadow-[0_30px_70px_-15px_rgba(0,0,0,0.95),0_0_40px_rgba(249,115,22,0.18)]"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="relative bg-gradient-to-b from-white via-slate-50 to-slate-200 p-6 flex items-center justify-center min-h-[280px] sm:min-h-[340px]">
+              <img
+                src={zoomProduct.image || `https://images.unsplash.com/photo-1542838132-92c53300491e?auto=format&fit=crop&q=80&w=600?text=${encodeURIComponent(zoomProduct.name)}`}
+                alt={zoomProduct.name}
+                className="max-h-[52vh] w-full object-contain drop-shadow-[0_24px_30px_rgba(15,23,42,0.45)] transition-transform duration-300 hover:scale-105"
+              />
+              {zoomProduct.category && (
+                <span className="absolute top-3 left-3 text-[10px] uppercase font-mono font-bold bg-orange-500 text-slate-950 px-2.5 py-1 rounded shadow">
+                  {zoomProduct.category}
+                </span>
+              )}
+              <button
+                type="button"
+                onClick={() => setZoomProduct(null)}
+                className="absolute top-3 right-3 p-1.5 rounded-lg bg-slate-950/85 hover:bg-slate-900 border border-slate-700 text-white cursor-pointer shadow"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-5 space-y-4">
+              <div>
+                <div className="flex flex-wrap items-center gap-2 text-[10px] font-mono text-slate-400 uppercase">
+                  {zoomProduct.code && <span>Cod: #{zoomProduct.code}</span>}
+                  <span>· EAN: {resolveDisplayEan(zoomProduct, products)}</span>
+                </div>
+                <h3 className="text-base font-bold text-white uppercase mt-1 leading-snug">
+                  {zoomProduct.name}
+                </h3>
+                <div className="mt-2 flex items-baseline justify-between border-t border-slate-800 pt-2">
+                  <span className="text-xs font-mono text-slate-400">Sin IVA: {fmt(zoomProduct.price)}</span>
+                  <span className="text-lg font-extrabold font-mono text-orange-400">
+                    {fmt(zoomProduct.price * (1 + IVA_RATE))} <span className="text-[10px] font-normal text-slate-400">c/IVA</span>
+                  </span>
+                </div>
+              </div>
+
+              {(() => {
+                const inCart = cart.find(ci => ci.id === zoomProduct.id);
+                if (inCart) {
+                  return (
+                    <div className="flex items-center justify-between bg-slate-950 rounded-xl p-2 border border-slate-800">
+                      <button
+                        type="button"
+                        onClick={() => handleUpdateQty(zoomProduct.id, inCart.qty - 1)}
+                        className="w-10 h-10 rounded-lg bg-rose-950/40 hover:bg-rose-900 border border-rose-900/40 text-rose-300 font-bold text-base cursor-pointer"
+                      >
+                        -
+                      </button>
+                      <span className="font-mono font-bold text-sm text-white">
+                        {inCart.qty} en el carrito
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => handleUpdateQty(zoomProduct.id, inCart.qty + 1)}
+                        className="w-10 h-10 rounded-lg bg-emerald-950/40 hover:bg-emerald-900 border border-emerald-900/40 text-emerald-300 font-bold text-base cursor-pointer"
+                      >
+                        +
+                      </button>
+                    </div>
+                  );
+                }
+                return (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      handleAddToCart(zoomProduct);
+                      setZoomProduct(null);
+                    }}
+                    className="w-full py-3 bg-orange-500 hover:bg-orange-400 text-slate-950 font-bold font-mono text-xs uppercase rounded-xl shadow transition-all flex items-center justify-center gap-2 cursor-pointer"
+                  >
+                    <ShoppingCart className="w-4 h-4" />
+                    Agregar Pedido al Carrito
+                  </button>
+                );
+              })()}
+            </div>
           </div>
         </div>
       )}
