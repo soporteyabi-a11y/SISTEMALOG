@@ -973,6 +973,60 @@ export async function migratePedidosEmpleadosToSupabase(payload: {
 }
 
 /**
+ * Dual-Write Hook: Upserts a single Employee Order into relational table pedidos_empleados_orders
+ */
+export async function syncPedidoEmpleadoToSupabase(order: any): Promise<boolean> {
+  if (!order || !order.id) return false;
+  try {
+    const { error } = await supabase
+      .from('pedidos_empleados_orders')
+      .upsert({
+        id: String(order.id),
+        employee: order.employee || order.nombreEmpleado || '',
+        cedula: order.cedula || '',
+        date_str: order.date || order.fecha || '',
+        subtotal: Number(order.subtotal) || 0,
+        iva: Number(order.iva) || 0,
+        total: Number(order.total) || 0,
+        items: Array.isArray(order.items) ? order.items : [],
+        data: order,
+        updated_at: new Date().toISOString()
+      }, { onConflict: 'id' });
+
+    if (error) {
+      if (error.code !== 'PGRST205') {
+        console.warn('[Supabase Pedidos] Error syncing employee order:', error.message);
+      }
+      return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Dual-Write Hook: Deletes a single Employee Order from relational table pedidos_empleados_orders
+ */
+export async function deletePedidoEmpleadoFromSupabase(orderId: string): Promise<boolean> {
+  if (!orderId) return false;
+  try {
+    const { error } = await supabase
+      .from('pedidos_empleados_orders')
+      .delete()
+      .eq('id', String(orderId));
+
+    if (error && error.code !== 'PGRST205') {
+      console.warn('[Supabase Pedidos] Error deleting employee order:', error.message);
+      return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
  * Batch Migrates Citas y Agendamiento (appointments, archived, clients) to Supabase
  */
 export async function migrateCitasToSupabase(payload: {

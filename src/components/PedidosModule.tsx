@@ -14,8 +14,11 @@ import {
 } from 'lucide-react';
 import * as XLSX from 'xlsx';
 import { saveToCloud, subscribeToCloud, forceRefreshFromCloud, loadFromCloud, getCloudStatus } from '../firebaseService';
+import { syncPedidoEmpleadoToSupabase, deletePedidoEmpleadoFromSupabase } from '../services/supabaseSyncService';
 import { CLOUD_SEED_PRODUCTS, CLOUD_SEED_ORDERS } from '../data/pedidosCatalogSeed';
 import { AppUser } from '../types';
+
+const CLOUD_SEED_ORDER_IDS = new Set(CLOUD_SEED_ORDERS.map(o => String(o.id)));
 
 // Safe LocalStorage proxy to prevent SecurityErrors in sandboxed environments
 const safeLocalStorage = {
@@ -79,6 +82,7 @@ interface Order {
   subtotal: number;
   iva: number;
   total: number;
+  _pendingSync?: boolean;
 }
 
 interface AccessConfig {
@@ -114,20 +118,61 @@ const safeFormatLocalDateTime = (dateStr: string) => {
   return d.toLocaleString('es-CO');
 };
 
+const extractLpOrderTimestamp = (id: any): number => {
+  const m = String(id || '').match(/^LP-(\d{12,15})(?:-|$)/);
+  if (m) {
+    const n = Number(m[1]);
+    if (Number.isFinite(n) && n > 1500000000000) return n;
+  }
+  return 0;
+};
+
+const extractOrderDateParts = (dateStr: any): { cleanDate: string; monthKey: string } => {
+  if (typeof dateStr !== 'string' || !dateStr.trim()) {
+    return { cleanDate: '', monthKey: 'N/A' };
+  }
+  const cleanDate = dateStr.trim().split(/[\s,]+/)[0].replace(/,+$/, '');
+  const parts = cleanDate.split('/');
+  if (parts.length >= 3) {
+    const month = parts[1].padStart(2, '0');
+    const year = parts[2].replace(/\D/g, '');
+    if (year.length === 4) {
+      return { cleanDate, monthKey: `${year}-${month}` };
+    }
+  }
+  return { cleanDate, monthKey: 'N/A' };
+};
+
 const safeGetTime = (dateStr: any): number => {
   if (!dateStr) return 0;
-  const d = new Date(dateStr);
-  if (!isNaN(d.getTime())) return d.getTime();
-  
   if (typeof dateStr === 'string') {
-    const match = dateStr.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})/);
-    if (match) {
-      const [, day, month, year] = match;
-      const parsedD = new Date(Number(year), Number(month) - 1, Number(day));
+    const trimmed = dateStr.trim();
+    // Parse es-CO / DD/MM/YYYY format first so day <= 12 never flips to US MM/DD/YYYY
+    const coMatch = trimmed.match(
+      /^(\d{1,2})\/(\d{1,2})\/(\d{4})(?:[,\s]+(\d{1,2}):(\d{1,2})(?::(\d{1,2}))?(?:\s*(a\.?\s*m\.?|p\.?\s*m\.?))?)?/i
+    );
+    if (coMatch) {
+      const [, dayStr, monthStr, yearStr, hourStr, minStr, secStr, ampmRaw] = coMatch;
+      let hours = hourStr ? Number(hourStr) : 0;
+      const minutes = minStr ? Number(minStr) : 0;
+      const seconds = secStr ? Number(secStr) : 0;
+      if (ampmRaw) {
+        const ampmNorm = ampmRaw.replace(/[\s.\u00a0]/g, '').toLowerCase();
+        if (ampmNorm === 'pm' && hours < 12) hours += 12;
+        if (ampmNorm === 'am' && hours === 12) hours = 0;
+      }
+      const parsedD = new Date(Number(yearStr), Number(monthStr) - 1, Number(dayStr), hours, minutes, seconds);
       if (!isNaN(parsedD.getTime())) return parsedD.getTime();
     }
   }
+  const d = new Date(dateStr);
+  if (!isNaN(d.getTime())) return d.getTime();
   return 0;
+};
+
+const getOrderSortTimestamp = (o: Partial<Order> | null | undefined): number => {
+  if (!o) return 0;
+  return Math.max(safeGetTime(o.date), extractLpOrderTimestamp(o.id));
 };
 
 function numeroALetras(num: number): string {
@@ -396,10 +441,23 @@ export default function PedidosModule({
   const [showConfirmModal, setShowConfirmModal] = useState(false);
   const [isDragging, setIsDragging] = useState(false);
 
-  // Synchronization locks for real-time Firestore looping triggers initialized to match custom initial states
+  // Synchronization locks for real-time looping triggers initialized to match custom initial states
   const lastSavedProducts = useRef<string>(JSON.stringify(products));
   const lastSavedOrders = useRef<string>(JSON.stringify(orders));
   const lastSavedConfig = useRef<string>(JSON.stringify(config));
+  const cloudOrdersSaveChainRef = useRef<Promise<void>>(Promise.resolve());
+  const deletedOrdersRef = useRef<Record<string, string>>((() => {
+    try {
+      const raw = localStorage.getItem('latin_pedidos_local_state');
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed && parsed.deletedOrders && typeof parsed.deletedOrders === 'object') {
+          return parsed.deletedOrders;
+        }
+      }
+    } catch {}
+    return {};
+  })());
 
   const IVA_RATE = 0.19;
 
@@ -418,15 +476,81 @@ export default function PedidosModule({
     setTimeout(() => setToast(null), 3000);
   };
 
-  // Manual trigger to pull fresh catalog, orders & config from Cloud Firestore
-  const handleManualSyncFromCloud = async () => {
-    setIsCloudSyncing(true);
+  const readLocalPedidosCache = (): { orders: Order[]; deletedOrders: Record<string, string>; hasLocalStorageOrders: boolean } => {
     try {
-      const [cloudProds, cloudOrders, cloudConfig] = await Promise.all([
+      const raw = localStorage.getItem('latin_pedidos_local_state');
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === 'object') {
+          return {
+            orders: Array.isArray(parsed.orders) ? parsed.orders : [],
+            deletedOrders: parsed.deletedOrders && typeof parsed.deletedOrders === 'object' ? parsed.deletedOrders : {},
+            hasLocalStorageOrders: Array.isArray(parsed.orders)
+          };
+        }
+      }
+    } catch {}
+    return { orders: [], deletedOrders: {}, hasLocalStorageOrders: false };
+  };
+
+  const mergeOrdersWithCloud = (
+    cloudOrdersRaw: any[],
+    localCandidatesRaw: Order[],
+    deletedMap: Record<string, string>,
+    canRescueFromLocal: boolean
+  ): { mergedSorted: Order[]; rescuedOrders: Order[] } => {
+    const byId = new Map<string, Order>();
+    const safeCloud = Array.isArray(cloudOrdersRaw) ? cloudOrdersRaw : [];
+    for (const o of safeCloud) {
+      if (o && o.id && !deletedMap[String(o.id)]) {
+        const { _pendingSync, ...clean } = o as Order;
+        byId.set(String(clean.id), clean);
+      }
+    }
+
+    const rescuedOrders: Order[] = [];
+    if (canRescueFromLocal && Array.isArray(localCandidatesRaw)) {
+      const now = Date.now();
+      const FOURTEEN_DAYS_MS = 14 * 86400000;
+      for (const localO of localCandidatesRaw) {
+        if (!localO || !localO.id) continue;
+        const oid = String(localO.id);
+        if (deletedMap[oid] || byId.has(oid) || CLOUD_SEED_ORDER_IDS.has(oid)) continue;
+        const ts = getOrderSortTimestamp(localO);
+        const isRecentLocalOrder = ts > 0 && (now - ts) <= FOURTEEN_DAYS_MS;
+        if (localO._pendingSync || isRecentLocalOrder) {
+          const { _pendingSync, ...cleanLocal } = localO;
+          byId.set(oid, cleanLocal);
+          rescuedOrders.push(cleanLocal);
+        }
+      }
+    }
+
+    const mergedSorted = Array.from(byId.values()).sort(
+      (a, b) => getOrderSortTimestamp(b) - getOrderSortTimestamp(a)
+    );
+    return { mergedSorted, rescuedOrders };
+  };
+
+  // Manual trigger to pull fresh catalog, orders & config from Supabase while preserving/rescuing un-synced local orders
+  const handleManualSyncFromCloud = async (silent: boolean = false) => {
+    if (!silent) setIsCloudSyncing(true);
+    try {
+      const localCache = readLocalPedidosCache();
+      const [cloudProds, cloudOrders, cloudConfig, cloudDeleted] = await Promise.all([
         forceRefreshFromCloud('pedidos_empleados_state', 'products'),
         forceRefreshFromCloud('pedidos_empleados_state', 'orders'),
-        forceRefreshFromCloud('pedidos_empleados_state', 'config')
+        forceRefreshFromCloud('pedidos_empleados_state', 'config'),
+        forceRefreshFromCloud('pedidos_empleados_state', 'deleted_orders')
       ]);
+
+      const mergedDeleted: Record<string, string> = {
+        ...localCache.deletedOrders,
+        ...deletedOrdersRef.current,
+        ...(cloudDeleted && typeof cloudDeleted === 'object' ? cloudDeleted : {})
+      };
+      deletedOrdersRef.current = mergedDeleted;
+      updateLocalCache('deletedOrders', mergedDeleted);
 
       let updatedCount = 0;
       if (Array.isArray(cloudProds) && cloudProds.length > 0) {
@@ -436,12 +560,25 @@ export default function PedidosModule({
         updatedCount += cloudProds.length;
       }
 
-      if (Array.isArray(cloudOrders) && cloudOrders.length > 0) {
-        const sorted = [...cloudOrders].sort((a, b) => safeGetTime(b?.date) - safeGetTime(a?.date));
-        setOrders(sorted);
-        updateLocalCache('orders', sorted);
-        lastSavedOrders.current = JSON.stringify(sorted);
-        updatedCount += sorted.length;
+      if (Array.isArray(cloudOrders)) {
+        const { mergedSorted, rescuedOrders } = mergeOrdersWithCloud(
+          cloudOrders,
+          localCache.orders,
+          mergedDeleted,
+          localCache.hasLocalStorageOrders
+        );
+        setOrders(mergedSorted);
+        updateLocalCache('orders', mergedSorted);
+        lastSavedOrders.current = JSON.stringify(mergedSorted);
+        updatedCount += mergedSorted.length;
+
+        // If this browser held recent non-deleted orders missing from cloud (e.g. from an earlier overwrite), push them back safely!
+        if (rescuedOrders.length > 0) {
+          const userEmail = currentUser?.email || 'soporteyabi@gmail.com';
+          await saveToCloud('pedidos_empleados_state', 'orders', mergedSorted, userEmail, true);
+          Promise.all(rescuedOrders.map(o => syncPedidoEmpleadoToSupabase(o))).catch(() => {});
+          triggerToast(`Se recuperaron y sincronizaron ${rescuedOrders.length} pedido(s) locales con Supabase`, 'success');
+        }
       }
 
       if (cloudConfig && typeof cloudConfig === 'object') {
@@ -451,21 +588,23 @@ export default function PedidosModule({
         lastSavedConfig.current = JSON.stringify(merged);
       }
 
-      triggerToast(`¡Sincronizado con Supabase! (${updatedCount} registros actualizados)`, 'success');
+      if (!silent) {
+        triggerToast(`¡Sincronizado con Supabase! (${updatedCount} registros actualizados)`, 'success');
+      }
     } catch (err: any) {
       console.warn('[PedidosModule] Error in manual sync:', err);
-      triggerToast('Conectado a Supabase (datos locales actualizados)', 'info');
+      if (!silent) {
+        triggerToast('Conectado a Supabase (datos locales actualizados)', 'info');
+      }
     } finally {
-      setIsCloudSyncing(false);
+      if (!silent) setIsCloudSyncing(false);
     }
   };
 
-  // 1. Initial Cloud Setup: Fast REST hydration + live subscriptions
+  // 1. Initial Cloud Setup: Fast REST hydration + live subscriptions + idle-tab focus refresh
   useEffect(() => {
-    // Immediate REST fetch to ensure all 38 products and 33 historical orders load without delay
     handleManualSyncFromCloud();
 
-    // Live cloud subscriptions
     const unsubProds = subscribeToCloud('pedidos_empleados_state', 'products', (data) => {
       if (Array.isArray(data) && data.length > 0) {
         const raw = JSON.stringify(data);
@@ -475,17 +614,32 @@ export default function PedidosModule({
       }
     });
 
+    const unsubDeleted = subscribeToCloud('pedidos_empleados_state', 'deleted_orders', (data) => {
+      if (data && typeof data === 'object') {
+        const merged = { ...deletedOrdersRef.current, ...data };
+        deletedOrdersRef.current = merged;
+        updateLocalCache('deletedOrders', merged);
+      }
+    });
+
     const unsubOrders = subscribeToCloud('pedidos_empleados_state', 'orders', (data) => {
-      if (Array.isArray(data) && data.length > 0) {
-        const sorted = [...data].sort((a, b) => {
-          const t1 = a ? safeGetTime(a.date) : 0;
-          const t2 = b ? safeGetTime(b.date) : 0;
-          return t2 - t1;
-        });
-        const raw = JSON.stringify(sorted);
+      if (Array.isArray(data)) {
+        const localCache = readLocalPedidosCache();
+        const { mergedSorted, rescuedOrders } = mergeOrdersWithCloud(
+          data,
+          localCache.orders,
+          deletedOrdersRef.current,
+          localCache.hasLocalStorageOrders
+        );
+        const raw = JSON.stringify(mergedSorted);
         lastSavedOrders.current = raw;
-        setOrders(sorted);
-        updateLocalCache('orders', sorted);
+        setOrders(mergedSorted);
+        updateLocalCache('orders', mergedSorted);
+        if (rescuedOrders.length > 0) {
+          const userEmail = currentUser?.email || 'soporteyabi@gmail.com';
+          saveToCloud('pedidos_empleados_state', 'orders', mergedSorted, userEmail, true);
+          Promise.all(rescuedOrders.map(o => syncPedidoEmpleadoToSupabase(o))).catch(() => {});
+        }
       }
     });
 
@@ -499,24 +653,35 @@ export default function PedidosModule({
       }
     });
 
+    let lastFocusRefresh = Date.now();
+    const handleVisibilityRefresh = () => {
+      if (document.visibilityState === 'visible' && Date.now() - lastFocusRefresh > 60000) {
+        lastFocusRefresh = Date.now();
+        handleManualSyncFromCloud(true);
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisibilityRefresh);
+
     return () => {
+      document.removeEventListener('visibilitychange', handleVisibilityRefresh);
       unsubProds();
+      unsubDeleted();
       unsubOrders();
       unsubConfig();
     };
   }, []);
 
-  const updateLocalCache = (key: 'products' | 'orders' | 'config', value: any) => {
+  const updateLocalCache = (key: 'products' | 'orders' | 'config' | 'deletedOrders', value: any) => {
     try {
       const current = localStorage.getItem('latin_pedidos_local_state');
-      let base: any = { products: SEED_PRODUCTS, orders: [], config: DEFAULT_CONFIG };
+      let base: any = { products: SEED_PRODUCTS, orders: [], config: DEFAULT_CONFIG, deletedOrders: {} };
       if (current) base = JSON.parse(current);
       base[key] = value;
       localStorage.setItem('latin_pedidos_local_state', JSON.stringify(base));
     } catch (e) {}
   };
 
-  // Safe action-based persistence wrappers (NO auto-running useEffect)
+  // Safe action-based persistence wrappers
   const saveProducts = (updatedProds: Product[]) => {
     setProducts(updatedProds);
     lastSavedProducts.current = JSON.stringify(updatedProds);
@@ -524,11 +689,102 @@ export default function PedidosModule({
     saveToCloud('pedidos_empleados_state', 'products', updatedProds);
   };
 
-  const saveOrders = (updatedOrders: Order[]) => {
-    setOrders(updatedOrders);
-    lastSavedOrders.current = JSON.stringify(updatedOrders);
-    updateLocalCache('orders', updatedOrders);
-    saveToCloud('pedidos_empleados_state', 'orders', updatedOrders);
+  // Serialized Read-Merge-Write for Orders: prevents stale tabs from overwriting concurrent employee orders
+  const saveOrders = (
+    updatedOrders: Order[],
+    options?: { touchedOrder?: Order; isEdit?: boolean; deletedOrderId?: string }
+  ) => {
+    const sortedLocal = [...updatedOrders].sort(
+      (a, b) => getOrderSortTimestamp(b) - getOrderSortTimestamp(a)
+    );
+    setOrders(sortedLocal);
+    lastSavedOrders.current = JSON.stringify(sortedLocal);
+    updateLocalCache('orders', sortedLocal);
+
+    const userEmail = currentUser?.email || 'soporteyabi@gmail.com';
+    const deletedOrderId = options?.deletedOrderId;
+    let touchedOrder = options?.touchedOrder;
+    const isEdit = Boolean(options?.isEdit);
+
+    if (deletedOrderId) {
+      deletedOrdersRef.current = {
+        ...deletedOrdersRef.current,
+        [deletedOrderId]: new Date().toISOString()
+      };
+      updateLocalCache('deletedOrders', deletedOrdersRef.current);
+    }
+
+    cloudOrdersSaveChainRef.current = cloudOrdersSaveChainRef.current
+      .then(async () => {
+        const [cloudOrdersRaw, cloudDeletedRaw] = await Promise.all([
+          forceRefreshFromCloud('pedidos_empleados_state', 'orders'),
+          forceRefreshFromCloud('pedidos_empleados_state', 'deleted_orders')
+        ]);
+
+        const mergedDeleted: Record<string, string> = {
+          ...(cloudDeletedRaw && typeof cloudDeletedRaw === 'object' ? cloudDeletedRaw : {}),
+          ...deletedOrdersRef.current
+        };
+        if (deletedOrderId) {
+          mergedDeleted[deletedOrderId] = new Date().toISOString();
+        }
+        deletedOrdersRef.current = mergedDeleted;
+        updateLocalCache('deletedOrders', mergedDeleted);
+
+        if (deletedOrderId) {
+          await saveToCloud('pedidos_empleados_state', 'deleted_orders', mergedDeleted, userEmail, true);
+        }
+
+        const cloudList: Order[] = Array.isArray(cloudOrdersRaw) ? cloudOrdersRaw : [];
+        const mergedMap = new Map<string, Order>();
+        for (const co of cloudList) {
+          if (co && co.id && !mergedDeleted[String(co.id)]) {
+            const { _pendingSync, ...clean } = co as Order;
+            mergedMap.set(String(clean.id), clean);
+          }
+        }
+
+        if (touchedOrder && touchedOrder.id && !mergedDeleted[String(touchedOrder.id)]) {
+          const existing = mergedMap.get(String(touchedOrder.id));
+          if (!isEdit && existing && existing.employee !== touchedOrder.employee) {
+            // Rare same-millisecond LP-timestamp collision across 2 devices: keep cloud order and assign unique suffix
+            touchedOrder = {
+              ...touchedOrder,
+              id: `${touchedOrder.id}-${Math.floor(100 + Math.random() * 900)}`
+            };
+          }
+          const { _pendingSync, ...cleanTouched } = touchedOrder;
+          mergedMap.set(String(cleanTouched.id), cleanTouched);
+          touchedOrder = cleanTouched;
+        } else if (!deletedOrderId) {
+          for (const lo of sortedLocal) {
+            if (lo && lo.id && !mergedDeleted[String(lo.id)] && !mergedMap.has(String(lo.id)) && !CLOUD_SEED_ORDER_IDS.has(String(lo.id))) {
+              const { _pendingSync, ...cleanLocal } = lo;
+              mergedMap.set(String(cleanLocal.id), cleanLocal);
+            }
+          }
+        }
+
+        const finalOrders = Array.from(mergedMap.values()).sort(
+          (a, b) => getOrderSortTimestamp(b) - getOrderSortTimestamp(a)
+        );
+
+        lastSavedOrders.current = JSON.stringify(finalOrders);
+        setOrders(finalOrders);
+        updateLocalCache('orders', finalOrders);
+
+        await saveToCloud('pedidos_empleados_state', 'orders', finalOrders, userEmail, true);
+
+        // Dual-write individual row into relational table pedidos_empleados_orders as permanent backup
+        if (deletedOrderId) {
+          deletePedidoEmpleadoFromSupabase(deletedOrderId).catch(() => {});
+        } else if (touchedOrder) {
+          syncPedidoEmpleadoToSupabase(touchedOrder).catch(() => {});
+        }
+      })
+      .catch((err) => {
+        console.warn('[PedidosModule] Error in serialized cloud order save:', err);
+      });
   };
 
   const saveConfig = (updatedConfig: AccessConfig) => {
@@ -657,6 +913,7 @@ export default function PedidosModule({
 
   const handleConfirmSubmitOrder = async () => {
     setShowConfirmModal(false);
+    const isEditing = Boolean(editOrderId);
     const orderId = editOrderId || `LP-${Date.now()}`;
     const newOrder: Order = {
       id: orderId,
@@ -666,20 +923,22 @@ export default function PedidosModule({
       items: [...cart],
       subtotal: cartSubtotal,
       iva: cartIva,
-      total: cartTotal
+      total: cartTotal,
+      _pendingSync: true
     };
 
     let updatedOrders = [...orders];
-    if (editOrderId) {
+    if (isEditing && editOrderId) {
       const idx = updatedOrders.findIndex(o => o.id === editOrderId);
       if (idx >= 0) updatedOrders[idx] = newOrder;
+      else updatedOrders = [newOrder, ...updatedOrders];
       triggerToast('Pedido modificado correctamente', 'success');
     } else {
       updatedOrders = [newOrder, ...updatedOrders];
       triggerToast('¡Pedido registrado correctamente!', 'success');
     }
 
-    saveOrders(updatedOrders);
+    saveOrders(updatedOrders, { touchedOrder: newOrder, isEdit: isEditing });
     setLastSubmittedOrder(newOrder);
     setCart([]);
     setEditOrderId(null);
@@ -907,7 +1166,7 @@ export default function PedidosModule({
   // Order interactions inside Admin Tab
   const handleDeleteOrder = (id: string) => {
     if (window.confirm('¿Está seguro de eliminar este pedido en la nube?')) {
-      saveOrders(orders.filter(o => o.id !== id));
+      saveOrders(orders.filter(o => o.id !== id), { deletedOrderId: id });
       triggerToast('Pedido eliminado correctamente', 'success');
     }
   };
@@ -1015,9 +1274,9 @@ export default function PedidosModule({
     const safeOrders = Array.isArray(orders) ? orders : [];
     safeOrders.forEach(o => {
       if (o && typeof o.date === 'string') {
-        const parts = o.date.split(' ')[0].split('/');
-        if (parts.length >= 3) {
-          list.add(`${parts[2]}-${parts[1]}`);
+        const { monthKey } = extractOrderDateParts(o.date);
+        if (monthKey !== 'N/A') {
+          list.add(monthKey);
         }
       }
     });
@@ -1030,8 +1289,7 @@ export default function PedidosModule({
     const safeOrders = Array.isArray(orders) ? orders : [];
     safeOrders.forEach(o => {
       if (o && typeof o.date === 'string') {
-        const dateParts = o.date.split(' ')[0].split('/');
-        const orderMonth = dateParts.length >= 3 ? `${dateParts[2]}-${dateParts[1]}` : 'N/A';
+        const { cleanDate, monthKey: orderMonth } = extractOrderDateParts(o.date);
         
         const matchMonth = repMonthFilter === 'all' || orderMonth === repMonthFilter;
         const matchEmp = repEmpFilter === 'all' || o.employee === repEmpFilter;
@@ -1042,7 +1300,7 @@ export default function PedidosModule({
               const matchProd = repProdFilter === 'all' || it.name === repProdFilter;
               if (matchProd) {
                 list.push({
-                  date: o.date.split(' ')[0],
+                  date: cleanDate,
                   cedula: o.cedula,
                   employee: o.employee,
                   code: it.code || '-',
@@ -1083,8 +1341,7 @@ export default function PedidosModule({
     const safeOrders = Array.isArray(orders) ? orders : [];
     safeOrders.forEach(o => {
       if (o && typeof o.date === 'string' && o.employee) {
-        const dateParts = o.date.split(' ')[0].split('/');
-        const orderMonth = dateParts.length >= 3 ? `${dateParts[2]}-${dateParts[1]}` : 'N/A';
+        const { monthKey: orderMonth } = extractOrderDateParts(o.date);
         if (repMonthFilter !== 'all' && orderMonth !== repMonthFilter) return;
 
         if (!map[o.employee]) {
@@ -1170,7 +1427,7 @@ export default function PedidosModule({
           {/* Cloud Sync Button */}
           <button
             type="button"
-            onClick={handleManualSyncFromCloud}
+            onClick={() => handleManualSyncFromCloud(false)}
             disabled={isCloudSyncing}
             className="px-3 py-1.5 bg-slate-900 hover:bg-slate-850 border border-orange-500/40 text-orange-300 hover:text-orange-200 rounded-md text-xs font-mono font-bold uppercase transition-all flex items-center gap-1.5 shadow-sm disabled:opacity-50 cursor-pointer"
             title="Sincronizar y recargar catálogo de 38 productos e historial de órdenes desde Supabase Cloud"
