@@ -4362,8 +4362,66 @@ export default function HorasModule({ currentUser }: { currentUser?: AppUser | n
                   </div>
                 </div>
 
-                {/* 6. BLOQUE OFICIAL DE FIRMAS Y PIE DE PÁGINA */}
-                <div className="grid grid-cols-3 gap-6 pt-4 border-t-2 border-[#0c2340] text-slate-900 mt-5 nomina-avoid-break">
+                {/* 6. FIRMA DE CONFORMIDAD DEL TRABAJADOR */}
+                <div className="mt-4 pt-3 border-t border-slate-400 text-slate-900 nomina-avoid-break">
+                  <div className="flex items-center justify-between mb-2">
+                    <span className="text-[8.5px] font-black uppercase text-[#0c2340] tracking-wide">
+                      FIRMA DE CONFORMIDAD DEL TRABAJADOR (RECIBÍ CONFORME)
+                    </span>
+                    <span className="text-[7px] text-slate-500 italic">
+                      Declaro que los turnos, horas y novedades relacionadas en este soporte corresponden a mi jornada
+                    </span>
+                  </div>
+
+                  {printPayrollSummary.rows.length > 0 ? (
+                    <div
+                      className={`grid gap-4 ${
+                        printPayrollSummary.rows.length === 1
+                          ? 'grid-cols-1 max-w-xs mx-auto'
+                          : printPayrollSummary.rows.length === 2
+                          ? 'grid-cols-2'
+                          : 'grid-cols-3'
+                      }`}
+                    >
+                      {printPayrollSummary.rows.map((row) => (
+                        <div
+                          key={`sign-${row.nom}`}
+                          className="border border-slate-300 rounded px-3 pt-1 pb-2 text-center bg-slate-50/40"
+                        >
+                          <div className="border-b border-slate-500 mb-1.5 h-9"></div>
+                          <p className="text-[8.5px] font-black uppercase tracking-wide text-[#0c2340] leading-tight">
+                            {row.nom}
+                          </p>
+                          <p className="text-[7px] text-slate-600 font-semibold leading-tight">
+                            {row.car} &bull; Trab: {formatHoursHuman(row.hT)} | Netas: {row.netas.toFixed(2)}h
+                          </p>
+                          <p className="text-[7px] text-slate-600 font-mono mt-1">
+                            C.C.: ______________________
+                          </p>
+                          <span className="inline-block mt-1 text-[6.5px] text-[#0c2340] border border-slate-400 bg-white px-2 py-0.5 rounded font-black tracking-wider">
+                            FIRMA DEL TRABAJADOR
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  ) : (
+                    <div className="max-w-xs mx-auto border border-slate-300 rounded px-3 pt-1 pb-2 text-center bg-slate-50/40">
+                      <div className="border-b border-slate-500 mb-1.5 h-9"></div>
+                      <p className="text-[8.5px] font-black uppercase tracking-wide text-[#0c2340]">
+                        Trabajador
+                      </p>
+                      <p className="text-[7px] text-slate-600 font-mono mt-0.5">
+                        C.C.: ______________________
+                      </p>
+                      <span className="inline-block mt-1 text-[6.5px] text-[#0c2340] border border-slate-400 bg-white px-2 py-0.5 rounded font-black tracking-wider">
+                        FIRMA DEL TRABAJADOR
+                      </span>
+                    </div>
+                  )}
+                </div>
+
+                {/* 7. BLOQUE OFICIAL DE FIRMAS ADMINISTRATIVAS Y PIE DE PÁGINA */}
+                <div className="grid grid-cols-3 gap-6 pt-4 border-t-2 border-[#0c2340] text-slate-900 mt-4 nomina-avoid-break">
                   <div className="text-center">
                     <div className="border-b border-slate-500 mb-1.5 h-10"></div>
                     <p className="text-[9px] font-black uppercase tracking-wide text-[#0c2340]">Washington Quiñones</p>
