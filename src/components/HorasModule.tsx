@@ -121,6 +121,7 @@ interface OvertimeRecord {
   pagado?: boolean;
   fechaPago?: string;
   corteLiquidado?: string;
+  compDeductedFromHT?: boolean;
 }
 
 interface Worker {
@@ -165,6 +166,23 @@ const parseTimeHoursSafe = (timeStr: string): number | null => {
   const [h, m] = timeStr.split(':').map(Number);
   if (Number.isNaN(h) || Number.isNaN(m)) return null;
   return h + m / 60;
+};
+
+// Calcula las horas efectivamente trabajadas (hT) descontando horas compensadas cuando el registro guardó la duración bruta del reloj
+const getEffectiveWorkedHours = (r: Partial<OvertimeRecord>): number => {
+  const rawHT = Number(r.hT) || 0;
+  const comp = Number(r.comp) || 0;
+  if (comp <= 0 || r.compDeductedFromHT) return rawHT;
+  const ent = parseTimeHoursSafe(r._ent || '');
+  let sal = parseTimeHoursSafe(r._sal || '');
+  if (ent !== null && sal !== null) {
+    if (sal < ent) sal += 24;
+    const clockSpan = Math.max(0, sal - ent);
+    if (Math.abs(rawHT - clockSpan) < 0.05) {
+      return Number(Math.max(0, clockSpan - comp).toFixed(3));
+    }
+  }
+  return rawHT;
 };
 
 // 1) Corrige turnos de sábado pendientes para que nunca liquiden recargo Dominical/Festivo (domFest = 0)
@@ -809,12 +827,16 @@ export default function HorasModule({ currentUser }: { currentUser?: AppUser | n
       return;
     }
 
-    // Incorporate deductions
+    // Descontar horas compensadas/deducidas del tiempo trabajado real del turno y de las extras netas
+    const rawWorkedHours = calculated.hT || 0;
+    const effectiveWorkedHours = Math.max(0, rawWorkedHours - deductedHours);
     const grossExtra = calculated.extraTotal || 0;
     const finalNet = Math.max(0, grossExtra - deductedHours);
 
     const completed: Partial<OvertimeRecord> = {
       ...calculated,
+      hT: Number(effectiveWorkedHours.toFixed(3)),
+      compDeductedFromHT: deductedHours > 0,
       nom: workerName,
       car: workerRole,
       are: workerDept,
@@ -931,7 +953,11 @@ export default function HorasModule({ currentUser }: { currentUser?: AppUser | n
     setDeductReason(record.mot || '');
     
     // Suggest the edit changes
-    setComputedPreview(record);
+    setComputedPreview({
+      ...record,
+      hT: getEffectiveWorkedHours(record),
+      compDeductedFromHT: (record.comp || 0) > 0 ? true : record.compDeductedFromHT,
+    });
     setActiveSubTab('registrar');
     triggerToast('Editando registro seleccionado', 'info');
   };
@@ -1155,7 +1181,7 @@ export default function HorasModule({ currentUser }: { currentUser?: AppUser | n
   const getCumulativeAggregateStats = (regs: OvertimeRecord[]) => {
     const stats = regs.reduce(
       (acc, r) => ({
-        hT: acc.hT + r.hT,
+        hT: acc.hT + getEffectiveWorkedHours(r),
         base: acc.base + r.base,
         extraTotal: acc.extraTotal + r.extraTotal,
         extraOrd: acc.extraOrd + (r.extraOrd || 0),
@@ -1410,18 +1436,19 @@ export default function HorasModule({ currentUser }: { currentUser?: AppUser | n
           paidCount: 0
         };
       }
+      const effectiveHT = getEffectiveWorkedHours(r);
       summaryMap[key].count += 1;
-      summaryMap[key].hT += r.hT || 0;
+      summaryMap[key].hT += effectiveHT;
       summaryMap[key].base += r.base || 0;
       if (r.tipo === 'sab') {
         summaryMap[key].sabCount += 1;
-        summaryMap[key].sabHT += r.hT || 0;
+        summaryMap[key].sabHT += effectiveHT;
       } else if (r.tipo === 'dom' || r.tipo === 'fest') {
         summaryMap[key].domFestCount += 1;
-        summaryMap[key].domFestHT += r.hT || 0;
+        summaryMap[key].domFestHT += effectiveHT;
       } else {
         summaryMap[key].ordCount += 1;
-        summaryMap[key].ordHT += r.hT || 0;
+        summaryMap[key].ordHT += effectiveHT;
       }
       summaryMap[key].extDiurna += r.extDiurna || 0;
       summaryMap[key].extNocturna += r.extNocturna || 0;
@@ -1441,7 +1468,7 @@ export default function HorasModule({ currentUser }: { currentUser?: AppUser | n
     });
 
     const rows = Object.values(summaryMap)
-      .filter(row => (row.hT || 0) > 0 || (row.netas || 0) > 0 || (row.recNoct || 0) > 0)
+      .filter(row => (row.hT || 0) > 0 || (row.netas || 0) > 0 || (row.recNoct || 0) > 0 || (row.comp || 0) > 0)
       .sort((a, b) => a.nom.localeCompare(b.nom));
 
     const grandTotals = rows.reduce((acc, row) => ({
@@ -2547,7 +2574,7 @@ export default function HorasModule({ currentUser }: { currentUser?: AppUser | n
                 {Object.keys(recordsIndexedByWorker).map(k => {
                   const chunk = recordsIndexedByWorker[k];
                   const workerNetas = chunk.regs.reduce((acc, r) => acc + (r.netas || 0), 0);
-                  const workerWorked = chunk.regs.reduce((acc, r) => acc + (r.hT || 0), 0);
+                  const workerWorked = chunk.regs.reduce((acc, r) => acc + getEffectiveWorkedHours(r), 0);
                   return (
                     <button
                       key={k}
@@ -2832,7 +2859,7 @@ export default function HorasModule({ currentUser }: { currentUser?: AppUser | n
                               </span>
                             </td>
                             <td className="p-4 text-center text-slate-300 whitespace-nowrap">{r._ent} a {r._sal}</td>
-                            <td className="p-4 text-center font-bold text-slate-200">{formatHoursHuman(r.hT)}</td>
+                            <td className="p-4 text-center font-bold text-slate-200">{formatHoursHuman(getEffectiveWorkedHours(r))}</td>
                             <td className="p-4 text-center text-slate-300 font-bold">{r.extraTotal.toFixed(2)}h</td>
                             <td className="p-4 text-center text-cyan-400">{r.extDiurna > 0 ? `${r.extDiurna.toFixed(2)}h` : '—'}</td>
                             <td className="p-4 text-center text-purple-400">{r.extNocturna > 0 ? `${r.extNocturna.toFixed(2)}h` : '—'}</td>
@@ -2890,7 +2917,7 @@ export default function HorasModule({ currentUser }: { currentUser?: AppUser | n
                           <td className="p-4">TOTAL ACUMULADO</td>
                           <td colSpan={3}></td>
                           <td className="p-4 text-center whitespace-nowrap">
-                            {formatHoursHuman(filteredRecords.reduce((acc, r) => acc + r.hT, 0))}
+                            {formatHoursHuman(filteredRecords.reduce((acc, r) => acc + getEffectiveWorkedHours(r), 0))}
                           </td>
                           <td className="p-4 text-center text-slate-300">
                             {filteredRecords.reduce((acc, r) => acc + r.extraTotal, 0).toFixed(1)}h
@@ -2995,7 +3022,7 @@ export default function HorasModule({ currentUser }: { currentUser?: AppUser | n
                           <span>Entrada <b className="text-slate-200">{r._ent}</b> → Salida <b className="text-slate-200">{r._sal}</b></span>
                           <span className="text-slate-600">&middot;</span>
                           <span className="font-mono bg-slate-900/80 border border-slate-800 px-2 py-0.5 rounded text-slate-350">
-                            {formatHoursHuman(r.hT)} trabajadas
+                            {formatHoursHuman(getEffectiveWorkedHours(r))} trabajadas
                           </span>
                         </div>
 
@@ -3576,7 +3603,7 @@ export default function HorasModule({ currentUser }: { currentUser?: AppUser | n
                                   </span>
                                 </td>
                                 <td className="p-4 text-center text-slate-300">{r._ent} a {r._sal}</td>
-                                <td className="p-4 text-center text-slate-200 font-bold">{formatHoursHuman(r.hT)}</td>
+                                <td className="p-4 text-center text-slate-200 font-bold">{formatHoursHuman(getEffectiveWorkedHours(r))}</td>
                                 <td className="p-4 text-center text-slate-400">{r.base}h</td>
                                 <td className="p-4 text-center text-slate-300">{r.extraTotal.toFixed(2)}h</td>
                                 <td className="p-4 text-center text-rose-400 font-semibold">{r.comp > 0 ? `-${r.comp.toFixed(2)}h` : '—'}</td>
@@ -3953,7 +3980,7 @@ export default function HorasModule({ currentUser }: { currentUser?: AppUser | n
                 </div>
                 <div>
                   <span className="text-[9px] text-slate-500 uppercase block">H. Trabajadas</span>
-                  <strong className="text-cyan-300">{formatHoursHuman(paymentPromptRecord.hT)}</strong>
+                  <strong className="text-cyan-300">{formatHoursHuman(getEffectiveWorkedHours(paymentPromptRecord))}</strong>
                 </div>
                 <div>
                   <span className="text-[9px] text-slate-500 uppercase block">H. Extras Netas</span>
@@ -4211,7 +4238,7 @@ export default function HorasModule({ currentUser }: { currentUser?: AppUser | n
                     (a, b) => a.fec.localeCompare(b.fec) || a._ent.localeCompare(b._ent)
                   );
                   const satRecords = chronologicalRecords.filter(r => r.tipo === 'sab');
-                  const satHours = satRecords.reduce((acc, r) => acc + (r.hT || 0), 0);
+                  const satHours = satRecords.reduce((acc, r) => acc + getEffectiveWorkedHours(r), 0);
                   return (
                   <div className="mb-3">
                     <div className="flex justify-between items-center mb-1">
@@ -4262,7 +4289,7 @@ export default function HorasModule({ currentUser }: { currentUser?: AppUser | n
                             <td className="font-bold uppercase">{r.nom}</td>
                             <td className="text-center">{r._ent}</td>
                             <td className="text-center">{r._sal}</td>
-                            <td className="text-center font-bold">{r.hT ? formatHoursHuman(r.hT) : '—'}</td>
+                            <td className="text-center font-bold">{getEffectiveWorkedHours(r) > 0 ? formatHoursHuman(getEffectiveWorkedHours(r)) : '—'}</td>
                             <td className="text-center">{r.extDiurna > 0 ? `${r.extDiurna.toFixed(2)}h` : '—'}</td>
                             <td className="text-center">{r.extNocturna > 0 ? `${r.extNocturna.toFixed(2)}h` : '—'}</td>
                             <td className="text-center">{r.recNoct > 0 ? `${r.recNoct.toFixed(2)}h` : '—'}</td>
@@ -4280,7 +4307,7 @@ export default function HorasModule({ currentUser }: { currentUser?: AppUser | n
                             TOTAL HORAS TRABAJADAS Y EXTRAS ({satRecords.length > 0 ? `${satRecords.length} SÁB: ${formatHoursHuman(satHours)}` : `${chronologicalRecords.length} TURNOS`}):
                           </td>
                           <td className="text-center">
-                            {formatHoursHuman(chronologicalRecords.reduce((acc, r) => acc + (r.hT || 0), 0))}
+                            {formatHoursHuman(chronologicalRecords.reduce((acc, r) => acc + getEffectiveWorkedHours(r), 0))}
                           </td>
                           <td className="text-center">
                             {chronologicalRecords.reduce((acc, r) => acc + (r.extDiurna || 0), 0).toFixed(2)}h
@@ -4362,92 +4389,104 @@ export default function HorasModule({ currentUser }: { currentUser?: AppUser | n
                   </div>
                 </div>
 
-                {/* 6. FIRMA DE CONFORMIDAD DEL TRABAJADOR */}
-                <div className="mt-4 pt-3 border-t border-slate-400 text-slate-900 nomina-avoid-break">
-                  <div className="flex items-center justify-between mb-2">
-                    <span className="text-[8.5px] font-black uppercase text-[#0c2340] tracking-wide">
-                      FIRMA DE CONFORMIDAD DEL TRABAJADOR (RECIBÍ CONFORME)
-                    </span>
-                    <span className="text-[7px] text-slate-500 italic">
-                      Declaro que los turnos, horas y novedades relacionadas en este soporte corresponden a mi jornada
-                    </span>
-                  </div>
+                {/* 6. BLOQUE OFICIAL DE FIRMAS ORGANIZADAS Y PIE DE PÁGINA */}
+                <div className="pt-3 border-t-2 border-[#0c2340] text-slate-900 mt-4 nomina-avoid-break">
+                  {printPayrollSummary.rows.length <= 1 ? (
+                    <div className="grid grid-cols-4 gap-4">
+                      <div className="text-center">
+                        <div className="border-b border-slate-500 mb-1 h-8"></div>
+                        <p className="text-[8px] font-black uppercase tracking-wide text-[#0c2340] leading-tight">Washington Quiñones</p>
+                        <p className="text-[6.8px] text-slate-600 font-semibold leading-tight mt-0.5">Aux coordinador logistico</p>
+                        <span className="inline-block mt-1 text-[6.5px] text-[#0c2340] border border-slate-400 bg-slate-100 px-1.5 py-0.5 rounded font-black tracking-wider">
+                          ELABORÓ
+                        </span>
+                      </div>
 
-                  {printPayrollSummary.rows.length > 0 ? (
-                    <div
-                      className={`grid gap-4 ${
-                        printPayrollSummary.rows.length === 1
-                          ? 'grid-cols-1 max-w-xs mx-auto'
-                          : printPayrollSummary.rows.length === 2
-                          ? 'grid-cols-2'
-                          : 'grid-cols-3'
-                      }`}
-                    >
-                      {printPayrollSummary.rows.map((row) => (
-                        <div
-                          key={`sign-${row.nom}`}
-                          className="border border-slate-300 rounded px-3 pt-1 pb-2 text-center bg-slate-50/40"
-                        >
-                          <div className="border-b border-slate-500 mb-1.5 h-9"></div>
-                          <p className="text-[8.5px] font-black uppercase tracking-wide text-[#0c2340] leading-tight">
-                            {row.nom}
-                          </p>
-                          <p className="text-[7px] text-slate-600 font-semibold leading-tight">
-                            {row.car} &bull; Trab: {formatHoursHuman(row.hT)} | Netas: {row.netas.toFixed(2)}h
-                          </p>
-                          <p className="text-[7px] text-slate-600 font-mono mt-1">
-                            C.C.: ______________________
-                          </p>
-                          <span className="inline-block mt-1 text-[6.5px] text-[#0c2340] border border-slate-400 bg-white px-2 py-0.5 rounded font-black tracking-wider">
-                            FIRMA DEL TRABAJADOR
-                          </span>
-                        </div>
-                      ))}
+                      <div className="text-center">
+                        <div className="border-b border-slate-500 mb-1 h-8"></div>
+                        <p className="text-[8px] font-black uppercase tracking-wide text-[#0c2340] leading-tight">Diana Agudelo</p>
+                        <p className="text-[6.8px] text-slate-600 font-semibold leading-tight mt-0.5">SST &amp; Talento Humano</p>
+                        <span className="inline-block mt-1 text-[6.5px] text-[#0c2340] border border-slate-400 bg-slate-100 px-1.5 py-0.5 rounded font-black tracking-wider">
+                          REVISÓ Y APROBÓ
+                        </span>
+                      </div>
+
+                      <div className="text-center">
+                        <div className="border-b border-slate-500 mb-1 h-8"></div>
+                        <p className="text-[8px] font-black uppercase tracking-wide text-[#0c2340] leading-tight">Contabilidad &amp; Nómina</p>
+                        <p className="text-[6.8px] text-slate-600 font-semibold leading-tight mt-0.5">Pagaduría Latin Products SAS</p>
+                        <span className="inline-block mt-1 text-[6.5px] text-[#0c2340] border border-slate-400 bg-slate-100 px-1.5 py-0.5 rounded font-black tracking-wider">
+                          RECIBIÓ CONFORME
+                        </span>
+                      </div>
+
+                      <div className="text-center">
+                        <div className="border-b border-slate-500 mb-1 h-8"></div>
+                        <p className="text-[8px] font-black uppercase tracking-wide text-[#0c2340] leading-tight truncate">
+                          {printPayrollSummary.rows[0]?.nom || 'Trabajador'}
+                        </p>
+                        <p className="text-[6.8px] text-slate-600 font-semibold leading-tight mt-0.5 truncate">
+                          {printPayrollSummary.rows[0]?.car ? `${printPayrollSummary.rows[0].car} · ` : ''}C.C.: ____________
+                        </p>
+                        <span className="inline-block mt-1 text-[6.5px] text-[#0c2340] border border-slate-400 bg-slate-100 px-1.5 py-0.5 rounded font-black tracking-wider">
+                          FIRMA TRABAJADOR
+                        </span>
+                      </div>
                     </div>
                   ) : (
-                    <div className="max-w-xs mx-auto border border-slate-300 rounded px-3 pt-1 pb-2 text-center bg-slate-50/40">
-                      <div className="border-b border-slate-500 mb-1.5 h-9"></div>
-                      <p className="text-[8.5px] font-black uppercase tracking-wide text-[#0c2340]">
-                        Trabajador
-                      </p>
-                      <p className="text-[7px] text-slate-600 font-mono mt-0.5">
-                        C.C.: ______________________
-                      </p>
-                      <span className="inline-block mt-1 text-[6.5px] text-[#0c2340] border border-slate-400 bg-white px-2 py-0.5 rounded font-black tracking-wider">
-                        FIRMA DEL TRABAJADOR
-                      </span>
-                    </div>
+                    <>
+                      <div className="grid grid-cols-3 gap-5">
+                        <div className="text-center">
+                          <div className="border-b border-slate-500 mb-1 h-8"></div>
+                          <p className="text-[8.5px] font-black uppercase tracking-wide text-[#0c2340] leading-tight">Washington Quiñones</p>
+                          <p className="text-[7px] text-slate-600 font-semibold leading-tight mt-0.5">Aux coordinador logistico</p>
+                          <span className="inline-block mt-1 text-[6.5px] text-[#0c2340] border border-slate-400 bg-slate-100 px-2 py-0.5 rounded font-black tracking-wider">
+                            ELABORÓ
+                          </span>
+                        </div>
+
+                        <div className="text-center">
+                          <div className="border-b border-slate-500 mb-1 h-8"></div>
+                          <p className="text-[8.5px] font-black uppercase tracking-wide text-[#0c2340] leading-tight">Diana Agudelo</p>
+                          <p className="text-[7px] text-slate-600 font-semibold leading-tight mt-0.5">SST &amp; Talento Humano</p>
+                          <span className="inline-block mt-1 text-[6.5px] text-[#0c2340] border border-slate-400 bg-slate-100 px-2 py-0.5 rounded font-black tracking-wider">
+                            REVISÓ Y APROBÓ
+                          </span>
+                        </div>
+
+                        <div className="text-center">
+                          <div className="border-b border-slate-500 mb-1 h-8"></div>
+                          <p className="text-[8.5px] font-black uppercase tracking-wide text-[#0c2340] leading-tight">Contabilidad &amp; Nómina</p>
+                          <p className="text-[7px] text-slate-600 font-semibold leading-tight mt-0.5">Pagaduría Latin Products SAS</p>
+                          <span className="inline-block mt-1 text-[6.5px] text-[#0c2340] border border-slate-400 bg-slate-100 px-2 py-0.5 rounded font-black tracking-wider">
+                            RECIBIÓ CONFORME
+                          </span>
+                        </div>
+                      </div>
+
+                      <div className="mt-3 pt-2.5 border-t border-slate-300 nomina-avoid-break">
+                        <p className="text-[7.5px] font-black uppercase text-[#0c2340] tracking-wider text-center mb-2">
+                          CONFORMIDAD DE COLABORADORES (FIRMA Y CÉDULA)
+                        </p>
+                        <div className={`grid gap-4 ${printPayrollSummary.rows.length >= 4 ? 'grid-cols-4' : 'grid-cols-3'}`}>
+                          {printPayrollSummary.rows.map((row) => (
+                            <div key={`sign-${row.nom}`} className="text-center">
+                              <div className="border-b border-slate-500 mb-1 h-7"></div>
+                              <p className="text-[7.8px] font-black uppercase tracking-wide text-[#0c2340] leading-tight truncate">
+                                {row.nom}
+                              </p>
+                              <p className="text-[6.5px] text-slate-600 font-semibold leading-tight mt-0.5 truncate">
+                                {row.car} &bull; C.C.: ___________
+                              </p>
+                              <span className="inline-block mt-1 text-[6px] text-[#0c2340] border border-slate-400 bg-slate-100 px-1.5 py-0.5 rounded font-black tracking-wider">
+                                FIRMA TRABAJADOR
+                              </span>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    </>
                   )}
-                </div>
-
-                {/* 7. BLOQUE OFICIAL DE FIRMAS ADMINISTRATIVAS Y PIE DE PÁGINA */}
-                <div className="grid grid-cols-3 gap-6 pt-4 border-t-2 border-[#0c2340] text-slate-900 mt-4 nomina-avoid-break">
-                  <div className="text-center">
-                    <div className="border-b border-slate-500 mb-1.5 h-10"></div>
-                    <p className="text-[9px] font-black uppercase tracking-wide text-[#0c2340]">Washington Quiñones</p>
-                    <p className="text-[7.5px] text-slate-600 font-semibold">Aux coordinador logistico</p>
-                    <span className="inline-block mt-1 text-[7px] text-[#0c2340] border border-slate-400 bg-slate-100 px-2 py-0.5 rounded font-black tracking-wider">
-                      ELABORÓ
-                    </span>
-                  </div>
-
-                  <div className="text-center">
-                    <div className="border-b border-slate-500 mb-1.5 h-10"></div>
-                    <p className="text-[9px] font-black uppercase tracking-wide text-[#0c2340]">Diana Agudelo</p>
-                    <p className="text-[7.5px] text-slate-600 font-semibold">SST &amp; Talento Humano</p>
-                    <span className="inline-block mt-1 text-[7px] text-[#0c2340] border border-slate-400 bg-slate-100 px-2 py-0.5 rounded font-black tracking-wider">
-                      REVISÓ Y APROBÓ
-                    </span>
-                  </div>
-
-                  <div className="text-center">
-                    <div className="border-b border-slate-500 mb-1.5 h-10"></div>
-                    <p className="text-[9px] font-black uppercase tracking-wide text-[#0c2340]">Contabilidad &amp; Nómina</p>
-                    <p className="text-[7.5px] text-slate-600 font-semibold">Pagaduría Latin Products SAS</p>
-                    <span className="inline-block mt-1 text-[7px] text-[#0c2340] border border-slate-400 bg-slate-100 px-2 py-0.5 rounded font-black tracking-wider">
-                      RECIBIÓ CONFORME
-                    </span>
-                  </div>
                 </div>
 
                 <div className="mt-4 text-[7.5px] font-mono text-slate-500 text-center border-t border-slate-300 pt-1.5">
