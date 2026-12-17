@@ -3,7 +3,8 @@ import {
   fetchCloudKeyFromSupabase,
   subscribeCloudKeyInSupabase,
   migrateNovedadesToSupabase,
-  migrateProvisionesToSupabase
+  migrateProvisionesToSupabase,
+  backfillLiqHistorialTable
 } from './services/supabaseSyncService';
 
 export type CloudEngineMode = 'supabase_primary';
@@ -152,6 +153,8 @@ export async function saveToCloud(
       migrateNovedadesToSupabase(cleanData).catch(() => {});
     } else if (collectionName === 'provisiones_state' && docId === 'saved_vouchers' && Array.isArray(cleanData)) {
       migrateProvisionesToSupabase(cleanData).catch(() => {});
+    } else if (collectionName === 'liq_state' && docId === 'historial' && Array.isArray(cleanData)) {
+      backfillLiqHistorialTable(cleanData).catch(() => {});
     }
 
     if (supaOk) {

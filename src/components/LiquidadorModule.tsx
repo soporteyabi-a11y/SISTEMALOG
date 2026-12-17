@@ -10,7 +10,8 @@ import {
   Search, Printer, Download, Upload, RefreshCw, Save, AlertTriangle, FileUp, Sparkles, Filter
 } from 'lucide-react';
 import { LIQ_SEED_CLIENTES as seedClientes, LIQ_SEED_CATALOG as seedCatalog, cleanRefVolume } from '../data/liquidadorSeed';
-import { saveToCloud, subscribeToCloud } from '../firebaseService';
+import { saveToCloud, subscribeToCloud, forceRefreshFromCloud } from '../firebaseService';
+import { syncLiqHistorialItemToSupabase, deleteLiqHistorialItemInSupabase } from '../services/supabaseSyncService';
 
 // Safe LocalStorage proxy to prevent SecurityErrors in sandboxed environments
 const safeLocalStorage = {
@@ -44,14 +45,15 @@ const safeLocalStorage = {
 
 const localStorage = safeLocalStorage;
 
-export default function LiquidadorModule() {
+export default function LiquidadorModule({ currentUser }: { currentUser?: any } = {}) {
   // Navigation
   const [activeSubTab, setActiveSubTab] = useState<'liquidacion' | 'catalogo' | 'clientes' | 'historial'>('liquidacion');
 
-  // Database collections (persisted in localStorage under separate keys to isolate from main ERP)
+  // Database collections (persisted in localStorage + synchronized with Supabase)
   const [catalog, setCatalog] = useState<any[]>([]);
   const [clientes, setClientes] = useState<Record<string, any>>({});
   const [historial, setHistorial] = useState<any[]>([]);
+  const [isSavingPV, setIsSavingPV] = useState(false);
 
   // Current PV form inputs
   const [clienteActual, setClienteActual] = useState('');
@@ -127,11 +129,58 @@ export default function LiquidadorModule() {
   const pdfInputRef = useRef<HTMLInputElement>(null);
   const [selectedPdfFile, setSelectedPdfFile] = useState<File | null>(null);
 
-  // Loop locks for Firestore array and record states
+  // Loop locks & multi-PC merge helpers for Firestore/Supabase states
   const lastSavedCatalog = useRef<string>('');
   const lastSavedLiqClientes = useRef<string>('');
   const lastSavedHistorial = useRef<string>('');
   const isInitialLoadCompleted = useRef<boolean>(false);
+  const historialRef = useRef<any[]>([]);
+  const saveHistorialCloudChainRef = useRef<Promise<void>>(Promise.resolve());
+  const deletedHistorialRef = useRef<Record<string, string>>((() => {
+    try {
+      const raw = localStorage.getItem('liq_deleted_historial');
+      const parsed = raw ? JSON.parse(raw) : {};
+      return parsed && typeof parsed === 'object' ? parsed : {};
+    } catch {
+      return {};
+    }
+  })());
+
+  const userSyncEmail = currentUser?.email || currentUser?.name || 'soporteyabi@gmail.com';
+
+  const getHistSortTs = (item: any): number => {
+    if (!item) return 0;
+    if (item.updatedAt) {
+      const t = Date.parse(String(item.updatedAt));
+      if (Number.isFinite(t)) return t;
+    }
+    const idPrefix = String(item.id || '').split('-')[0];
+    const numId = Number(idPrefix);
+    if (Number.isFinite(numId) && numId > 1000000000000) return numId;
+    if (item.fecha) {
+      const tf = Date.parse(String(item.fecha));
+      if (Number.isFinite(tf)) return tf;
+    }
+    return 0;
+  };
+
+  const mergeHistorialArrays = (localArr: any[], cloudArr: any[], deletedMap: Record<string, string>): any[] => {
+    const map = new Map<string, any>();
+    const addEntry = (entry: any) => {
+      if (!entry || entry.id === undefined || entry.id === null) return;
+      const id = String(entry.id);
+      if (deletedMap[id]) return;
+      const existing = map.get(id);
+      if (!existing) {
+        map.set(id, { ...entry, id });
+      } else if (getHistSortTs(entry) >= getHistSortTs(existing)) {
+        map.set(id, { ...entry, id });
+      }
+    };
+    (Array.isArray(cloudArr) ? cloudArr : []).forEach(addEntry);
+    (Array.isArray(localArr) ? localArr : []).forEach(addEntry);
+    return Array.from(map.values()).sort((a, b) => getHistSortTs(b) - getHistSortTs(a));
+  };
 
   // Initialize and load catalogs on mount
   useEffect(() => {
@@ -181,16 +230,30 @@ export default function LiquidadorModule() {
 
     const savedHist = localStorage.getItem('liq_historial');
     if (savedHist) {
-      setHistorial(JSON.parse(savedHist));
-      lastSavedHistorial.current = savedHist;
+      try {
+        const parsedHist = JSON.parse(savedHist);
+        if (Array.isArray(parsedHist)) {
+          const cleanHist = parsedHist.filter(h => h && h.id && !deletedHistorialRef.current[String(h.id)]);
+          historialRef.current = cleanHist;
+          setHistorial(cleanHist);
+          lastSavedHistorial.current = JSON.stringify(cleanHist);
+        } else {
+          historialRef.current = [];
+          lastSavedHistorial.current = JSON.stringify([]);
+        }
+      } catch {
+        historialRef.current = [];
+        lastSavedHistorial.current = JSON.stringify([]);
+      }
     } else {
+      historialRef.current = [];
       lastSavedHistorial.current = JSON.stringify([]);
     }
 
     // Now mark initial load as completed BEFORE establishing subscriptions
     isInitialLoadCompleted.current = true;
 
-    // 2. Subscribe to live Firestore state updates
+    // 2. Subscribe to live cloud state updates
     const unsubCatalog = subscribeToCloud('liq_state', 'catalog', (data, rawDoc) => {
       if (Array.isArray(data) && data.length > 0) {
         const rawCloud = JSON.stringify(data);
@@ -217,16 +280,72 @@ export default function LiquidadorModule() {
       }
     });
 
-    const unsubHistorial = subscribeToCloud('liq_state', 'historial', (data, rawDoc) => {
-      if (Array.isArray(data)) {
-        const rawCloud = JSON.stringify(data);
-        if (rawCloud === lastSavedHistorial.current) return;
+    const reconcileHistorialFromCloud = async (cloudHistInput?: any[] | null, cloudDelInput?: Record<string, string> | null) => {
+      try {
+        const [freshDel, freshHist] = await Promise.all([
+          cloudDelInput !== undefined ? Promise.resolve(cloudDelInput) : forceRefreshFromCloud('liq_state', 'deleted_historial'),
+          cloudHistInput !== undefined ? Promise.resolve(cloudHistInput) : forceRefreshFromCloud('liq_state', 'historial')
+        ]);
 
-        lastSavedHistorial.current = rawCloud;
-        setHistorial(data);
-        localStorage.setItem('liq_historial', rawCloud);
+        if (freshDel && typeof freshDel === 'object') {
+          deletedHistorialRef.current = { ...deletedHistorialRef.current, ...freshDel };
+          localStorage.setItem('liq_deleted_historial', JSON.stringify(deletedHistorialRef.current));
+        }
+
+        const cloudArr = Array.isArray(freshHist) ? freshHist : [];
+        const merged = mergeHistorialArrays(historialRef.current, cloudArr, deletedHistorialRef.current);
+        const mergedRaw = JSON.stringify(merged);
+
+        if (mergedRaw !== lastSavedHistorial.current) {
+          lastSavedHistorial.current = mergedRaw;
+          historialRef.current = merged;
+          setHistorial(merged);
+          localStorage.setItem('liq_historial', mergedRaw);
+          localStorage.setItem('liq_historial_updatedAt', new Date().toISOString());
+        }
+
+        // If local had unsynced records not deleted by tombstones, rescue them to Supabase
+        const cloudIds = new Set(cloudArr.filter(Boolean).map((item: any) => String(item.id)));
+        const hasUnsyncedLocal = merged.some(item => !cloudIds.has(String(item.id)));
+        if (hasUnsyncedLocal && merged.length > 0) {
+          saveToCloud('liq_state', 'historial', merged, userSyncEmail, true).catch(() => {});
+        }
+      } catch (err) {
+        console.warn('[Liquidador] Error reconciling historial:', err);
+      }
+    };
+
+    reconcileHistorialFromCloud();
+
+    const unsubDeletedHistorial = subscribeToCloud('liq_state', 'deleted_historial', (data) => {
+      if (data && typeof data === 'object') {
+        deletedHistorialRef.current = { ...deletedHistorialRef.current, ...data };
+        localStorage.setItem('liq_deleted_historial', JSON.stringify(deletedHistorialRef.current));
+        const filtered = historialRef.current.filter(item => item && item.id && !deletedHistorialRef.current[String(item.id)]);
+        const filteredRaw = JSON.stringify(filtered);
+        if (filteredRaw !== lastSavedHistorial.current) {
+          lastSavedHistorial.current = filteredRaw;
+          historialRef.current = filtered;
+          setHistorial(filtered);
+          localStorage.setItem('liq_historial', filteredRaw);
+        }
       }
     });
+
+    const unsubHistorial = subscribeToCloud('liq_state', 'historial', (data) => {
+      if (Array.isArray(data)) {
+        reconcileHistorialFromCloud(data);
+      }
+    });
+
+    let lastVisibilitySync = Date.now();
+    const handleVisibilitySync = () => {
+      if (document.visibilityState === 'visible' && Date.now() - lastVisibilitySync > 60000) {
+        lastVisibilitySync = Date.now();
+        reconcileHistorialFromCloud();
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisibilitySync);
 
     // Dynamic Script Injection for pdf.js if not present
     if (!(window as any).pdfjsLib) {
@@ -247,8 +366,10 @@ export default function LiquidadorModule() {
     }
 
     return () => {
+      document.removeEventListener('visibilitychange', handleVisibilitySync);
       unsubCatalog();
       unsubClientes();
+      unsubDeletedHistorial();
       unsubHistorial();
     };
   }, []);
@@ -952,8 +1073,9 @@ export default function LiquidadorModule() {
     showToast('success', 'Liquidación reiniciada.');
   };
 
-  // Save bill into local history
+  // Save bill into synced history (local + Supabase multi-PC safe merge)
   const handleSavePV = () => {
+    if (isSavingPV) return;
     if (!clienteActual || !sucursalActual) {
       showToast('error', 'Selecciona el cliente y sucursal antes de guardar.');
       return;
@@ -963,29 +1085,82 @@ export default function LiquidadorModule() {
       return;
     }
 
+    setIsSavingPV(true);
+    const nowIso = new Date().toISOString();
     const newPvItem = {
-      id: Date.now().toString(),
+      id: `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
       timestamp: new Date().toLocaleString('es-CO'),
-      numPV: pvNum,
+      updatedAt: nowIso,
+      savedBy: userSyncEmail,
+      numPV: pvNum.trim(),
       fecha: pvFecha,
       oc: pvOc,
       cliente: clienteActual,
       sucursal: sucursalActual,
-      pedido,
-      preciosPV,
-      selectedProductIndex,
+      pedido: { ...pedido },
+      preciosPV: { ...preciosPV },
+      selectedProductIndex: { ...selectedProductIndex },
       subtotal: totals.subtotal,
+      totalCajas: totals.cajas,
+      totalUnidades: totals.unidades,
+      totalPeso: totals.peso,
       extractedCajas,
       extractedPeso
     };
 
-    setHistorial(prev => {
-      const updated = [newPvItem, ...prev];
-      localStorage.setItem('liq_historial', JSON.stringify(updated));
-      return updated;
-    });
+    const nextLocal = mergeHistorialArrays([newPvItem, ...historialRef.current], [], deletedHistorialRef.current);
+    const nextRaw = JSON.stringify(nextLocal);
+    historialRef.current = nextLocal;
+    lastSavedHistorial.current = nextRaw;
+    setHistorial(nextLocal);
+    localStorage.setItem('liq_historial', nextRaw);
+    localStorage.setItem('liq_historial_updatedAt', nowIso);
 
-    showToast('success', `Pedido ${pvNum} de ${clienteActual} guardado exitosamente.`);
+    saveHistorialCloudChainRef.current = saveHistorialCloudChainRef.current
+      .then(async () => {
+        const [cloudHist, cloudDel] = await Promise.all([
+          forceRefreshFromCloud('liq_state', 'historial'),
+          forceRefreshFromCloud('liq_state', 'deleted_historial')
+        ]);
+
+        const mergedDel: Record<string, string> = {
+          ...(cloudDel && typeof cloudDel === 'object' ? cloudDel : {}),
+          ...deletedHistorialRef.current
+        };
+        if (mergedDel[newPvItem.id]) {
+          delete mergedDel[newPvItem.id];
+        }
+        deletedHistorialRef.current = mergedDel;
+        localStorage.setItem('liq_deleted_historial', JSON.stringify(mergedDel));
+
+        const finalMerged = mergeHistorialArrays(
+          [newPvItem, ...historialRef.current],
+          Array.isArray(cloudHist) ? cloudHist : [],
+          mergedDel
+        );
+        const finalRaw = JSON.stringify(finalMerged);
+        lastSavedHistorial.current = finalRaw;
+        historialRef.current = finalMerged;
+        setHistorial(finalMerged);
+        localStorage.setItem('liq_historial', finalRaw);
+        localStorage.setItem('liq_historial_updatedAt', new Date().toISOString());
+
+        const cloudOk = await saveToCloud('liq_state', 'historial', finalMerged, userSyncEmail, true);
+        await syncLiqHistorialItemToSupabase(newPvItem).catch(() => {});
+
+        if (cloudOk) {
+          showToast('success', `Pedido ${newPvItem.numPV} de ${clienteActual} guardado en historial y nube.`);
+        } else {
+          showToast('error', `Pedido ${newPvItem.numPV} guardado localmente, pero falló la sincronización con la nube.`);
+        }
+      })
+      .catch((err) => {
+        console.warn('[Liquidador] Error guardando PV en la nube:', err);
+        showToast('error', `Pedido ${newPvItem.numPV} guardado en este equipo (sin conexión a la nube).`);
+      })
+      .finally(() => {
+        setIsSavingPV(false);
+      });
   };
 
   // Load a saved PV from history
@@ -1006,20 +1181,64 @@ export default function LiquidadorModule() {
     showToast('success', `Cargado PV ${item.numPV} de ${item.cliente}`);
   };
 
-  // Delete a saved PV from history
+  // Delete a saved PV from history (with tombstones + cloud sync)
   const handleDeletePVFromHistory = (id: string) => {
+    const sid = String(id);
     setConfirmState({
       isOpen: true,
       title: 'ELIMINAR LIQUIDACIÓN',
-      message: '¿Estás seguro de que deseas eliminar este registro de liquidación en el historial local? Esta acción no se puede deshacer.',
+      message: '¿Estás seguro de que deseas eliminar este registro de liquidación del historial sincronizado? Esta acción no se puede deshacer.',
       onConfirm: () => {
-        setHistorial(prev => {
-          const filtered = prev.filter(item => item.id !== id);
-          localStorage.setItem('liq_historial', JSON.stringify(filtered));
-          return filtered;
-        });
-        showToast('success', 'Registro eliminado del historial');
+        const deletedAt = new Date().toISOString();
+        deletedHistorialRef.current = { ...deletedHistorialRef.current, [sid]: deletedAt };
+        localStorage.setItem('liq_deleted_historial', JSON.stringify(deletedHistorialRef.current));
+
+        const filtered = historialRef.current.filter(item => item && String(item.id) !== sid);
+        const filteredRaw = JSON.stringify(filtered);
+        historialRef.current = filtered;
+        lastSavedHistorial.current = filteredRaw;
+        setHistorial(filtered);
+        localStorage.setItem('liq_historial', filteredRaw);
+        localStorage.setItem('liq_historial_updatedAt', deletedAt);
+
         setConfirmState(prev => ({ ...prev, isOpen: false }));
+
+        saveHistorialCloudChainRef.current = saveHistorialCloudChainRef.current
+          .then(async () => {
+            const [cloudHist, cloudDel] = await Promise.all([
+              forceRefreshFromCloud('liq_state', 'historial'),
+              forceRefreshFromCloud('liq_state', 'deleted_historial')
+            ]);
+
+            const mergedDel: Record<string, string> = {
+              ...(cloudDel && typeof cloudDel === 'object' ? cloudDel : {}),
+              ...deletedHistorialRef.current,
+              [sid]: deletedAt
+            };
+            deletedHistorialRef.current = mergedDel;
+            localStorage.setItem('liq_deleted_historial', JSON.stringify(mergedDel));
+            await saveToCloud('liq_state', 'deleted_historial', mergedDel, userSyncEmail, true);
+
+            const finalMerged = mergeHistorialArrays(
+              historialRef.current,
+              Array.isArray(cloudHist) ? cloudHist : [],
+              mergedDel
+            );
+            const finalRaw = JSON.stringify(finalMerged);
+            lastSavedHistorial.current = finalRaw;
+            historialRef.current = finalMerged;
+            setHistorial(finalMerged);
+            localStorage.setItem('liq_historial', finalRaw);
+            localStorage.setItem('liq_historial_updatedAt', new Date().toISOString());
+
+            await saveToCloud('liq_state', 'historial', finalMerged, userSyncEmail, true);
+            await deleteLiqHistorialItemInSupabase(sid).catch(() => {});
+            showToast('success', 'Registro eliminado del historial y sincronizado.');
+          })
+          .catch((err) => {
+            console.warn('[Liquidador] Error eliminando PV en la nube:', err);
+            showToast('success', 'Registro eliminado localmente.');
+          });
       }
     });
   };
@@ -1059,22 +1278,31 @@ export default function LiquidadorModule() {
           lastSavedCatalog.current = rawCat;
           localStorage.setItem('liq_catalog', rawCat);
           localStorage.setItem('liq_catalog_updatedAt', nowIso);
-          saveToCloud('liq_state', 'catalog', cleanedCat);
+          saveToCloud('liq_state', 'catalog', cleanedCat, userSyncEmail, true);
           
           setClientes(data.clientes);
           const rawCli = JSON.stringify(data.clientes);
           lastSavedLiqClientes.current = rawCli;
           localStorage.setItem('liq_clientes', rawCli);
           localStorage.setItem('liq_clientes_updatedAt', nowIso);
-          saveToCloud('liq_state', 'clientes', data.clientes);
+          saveToCloud('liq_state', 'clientes', data.clientes, userSyncEmail, true);
           
-          if (data.historial) {
-            setHistorial(data.historial);
-            const rawHist = JSON.stringify(data.historial);
+          if (Array.isArray(data.historial)) {
+            const restoredDel = { ...deletedHistorialRef.current };
+            data.historial.forEach((h: any) => {
+              if (h && h.id !== undefined) delete restoredDel[String(h.id)];
+            });
+            deletedHistorialRef.current = restoredDel;
+            localStorage.setItem('liq_deleted_historial', JSON.stringify(restoredDel));
+
+            const mergedHist = mergeHistorialArrays(historialRef.current, data.historial, restoredDel);
+            const rawHist = JSON.stringify(mergedHist);
+            setHistorial(mergedHist);
+            historialRef.current = mergedHist;
             lastSavedHistorial.current = rawHist;
             localStorage.setItem('liq_historial', rawHist);
             localStorage.setItem('liq_historial_updatedAt', nowIso);
-            saveToCloud('liq_state', 'historial', data.historial);
+            saveToCloud('liq_state', 'historial', mergedHist, userSyncEmail, true);
           }
           showToast('success', 'Base de datos restaurada correctamente');
         } else {
@@ -1652,12 +1880,13 @@ export default function LiquidadorModule() {
           {/* User Operation Buttons */}
           <div className="flex flex-wrap items-center gap-2.5 print:hidden">
             <button
+              type="button"
               onClick={handleSavePV}
-              disabled={totals.cajas === 0}
+              disabled={totals.cajas === 0 || isSavingPV}
               className="bg-hud-green hover:bg-hud-green/90 disabled:opacity-45 text-slate-950 font-mono font-bold text-xs px-5 py-3 rounded-lg flex items-center gap-2 transition-all tracking-wider uppercase font-extrabold cursor-pointer"
             >
               <Save className="w-4 h-4" />
-              Guardar en Historial
+              {isSavingPV ? 'Guardando...' : 'Guardar en Historial'}
             </button>
 
             <button

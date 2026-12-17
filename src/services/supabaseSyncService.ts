@@ -1472,6 +1472,57 @@ export async function migrateLiquidadorToSupabase(payload: {
 }
 
 /**
+ * Mirrors saved Liquidador PV records to relational table public.liq_historial
+ */
+export async function syncLiqHistorialItemToSupabase(item: any): Promise<boolean> {
+  try {
+    if (!item || item.id === undefined || item.id === null) return false;
+    const { error } = await supabase
+      .from('liq_historial')
+      .upsert(
+        {
+          id: String(item.id).slice(0, 128),
+          data: item,
+          updated_at: item.updatedAt || new Date().toISOString()
+        },
+        { onConflict: 'id' }
+      );
+    return !error;
+  } catch {
+    return false;
+  }
+}
+
+export async function deleteLiqHistorialItemInSupabase(id: string): Promise<boolean> {
+  try {
+    if (!id) return false;
+    const { error } = await supabase
+      .from('liq_historial')
+      .delete()
+      .eq('id', String(id).slice(0, 128));
+    return !error;
+  } catch {
+    return false;
+  }
+}
+
+export async function backfillLiqHistorialTable(items: any[]): Promise<void> {
+  try {
+    if (!Array.isArray(items) || items.length === 0) return;
+    const mapped = items
+      .filter((h: any) => h && h.id !== undefined && h.id !== null)
+      .map((h: any) => ({
+        id: String(h.id).slice(0, 128),
+        data: h,
+        updated_at: h.updatedAt || new Date().toISOString()
+      }));
+    for (let i = 0; i < mapped.length; i += 50) {
+      await supabase.from('liq_historial').upsert(mapped.slice(i, i + 50), { onConflict: 'id' });
+    }
+  } catch {}
+}
+
+/**
  * Batch Migrates Auxiliaries (deleted_orders, reminders, cierres) & Sync Queue / Audit Logs to Supabase
  */
 export async function migrateAuxiliaresAndLogsToSupabase(payload: {

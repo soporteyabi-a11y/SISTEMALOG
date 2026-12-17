@@ -504,7 +504,8 @@ export default function App() {
     'pedidos_empleados_state/orders': { col: 'pedidos_empleados_state', doc: 'deleted_orders', localKey: 'latin_pedidos_deleted_orders' },
     'provisiones_state/saved_vouchers': { col: 'provisiones_state', doc: 'deleted_vouchers', localKey: 'prov_deleted_vouchers' },
     'horas_extras_state/records': { col: 'horas_extras_state', doc: 'deleted_records', localKey: 'latin_overtime_deleted' },
-    'citas_state/appointments': { col: 'citas_state', doc: 'deleted_appointments', localKey: 'logicoord_deleted_appts' }
+    'citas_state/appointments': { col: 'citas_state', doc: 'deleted_appointments', localKey: 'logicoord_deleted_appts' },
+    'liq_state/historial': { col: 'liq_state', doc: 'deleted_historial', localKey: 'liq_deleted_historial' }
   };
 
   const mergeCloudArraySnapshot = async (targetKey: string, snapshotArr: any[], userEmail: string): Promise<number> => {
@@ -6527,7 +6528,7 @@ export default function App() {
           ) : null}
 
           {activeTab === 'liquidador' ? (
-            <LiquidadorModule />
+            <LiquidadorModule currentUser={currentUser} />
           ) : null}
 
           {activeTab === 'horasExtras' ? (
