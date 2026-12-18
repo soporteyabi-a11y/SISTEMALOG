@@ -1385,7 +1385,14 @@ export default function OrdersModule({
                       </td>
                       <td className="p-4">
                         <div className="font-bold text-white text-xs">{order.id}</div>
-                        <div className="text-[10px] text-slate-400">PV: <span className="text-yellow-450 font-black text-yellow-400">{order.pv || 'N/A'}</span></div>
+                        <div className="text-[10px] text-slate-400 flex items-center gap-1 flex-wrap">
+                          <span>PV: <span className="text-yellow-450 font-black text-yellow-400">{order.pv || 'N/A'}</span></span>
+                          {order.isSplit && (
+                            <span className="text-[8px] font-bold px-1 py-0.5 rounded bg-yellow-400/15 border border-yellow-400/40 text-yellow-300 uppercase" title="Factura o despacho adicional vinculado a la misma PV">
+                              ADIC.
+                            </span>
+                          )}
+                        </div>
                         <div className="text-[9px] text-slate-500">OC: {order.oc || 'N/A'}</div>
                         {order.manifiesto && (
                           <div className="mt-1 inline-flex items-center gap-1 text-[8.5px] text-sky-300 bg-sky-950/60 border border-sky-700/50 px-1.5 py-0.5 rounded font-bold">

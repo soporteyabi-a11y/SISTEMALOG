@@ -175,6 +175,17 @@ const normalizeCarrierName = (name: string): string => {
   return String(name || '').trim();
 };
 
+const isNoFreightClientPickup = (transportadora?: string): boolean => {
+  const trUpper = String(transportadora || '').trim().toUpperCase();
+  return (
+    trUpper.includes('RECOGE CLIENTE') ||
+    trUpper.includes('CLIENTE RECOGE') ||
+    trUpper.includes('SIN FLETE') ||
+    trUpper.includes('TRANSPORTE DEL CLIENTE') ||
+    trUpper.includes('RECOGE EN PLANTA')
+  );
+};
+
 const sanitizeJunkFactura = (rawFact: string, estado: string, fechaFactura?: string): string => {
   const f = String(rawFact || '').trim();
   if (!f) return '';
@@ -1567,11 +1578,11 @@ export default function App() {
       ? `${currentUser.nombre} (${currentUser.email})` 
       : 'Washington Quiñones (soporteyabi@gmail.com)';
 
-    // Search existing order by ID, PV or Factura (ignoring Anulados)
-    const idx = orders.findIndex(o => 
+    // Search existing order: for split (+ FACTURA) records only match by exact ID so the parent PV is never overwritten
+    const idx = orders.findIndex(o =>
       (o.id && filled.id && o.id === filled.id) ||
-      (cleanPv && o.pv && o.pv.trim().toLowerCase() === cleanPv && o.estado !== 'Anulado') ||
-      (cleanFact && o.factura && o.factura.trim().toLowerCase() === cleanFact && o.estado !== 'Anulado')
+      (!filled.isSplit && !o.isSplit && cleanPv && o.pv && o.pv.trim().toLowerCase() === cleanPv && o.estado !== 'Anulado') ||
+      (!filled.isSplit && cleanFact && o.factura && o.factura.trim().toLowerCase() === cleanFact && o.estado !== 'Anulado')
     );
 
     if (idx !== -1) {
@@ -1601,7 +1612,7 @@ export default function App() {
         message: `La orden ${updated[idx].id} (PV: ${filled.pv || updated[idx].pv}) fue actualizada con sello de ${authorStamp}.`
       });
       setTimeout(() => setPSuccessToast(null), 5000);
-      if (editingOrder && (editingOrder.id === merged.id || editingOrder.pv === merged.pv)) {
+      if (editingOrder && editingOrder.id === merged.id) {
         setEditingOrder(null);
         setIsOrderFormOpen(false);
       }
@@ -1650,10 +1661,10 @@ export default function App() {
 
     orders.forEach(o => {
       if (o.id) existingById[o.id] = o;
-      if (o.pv && o.pv.trim() && o.estado !== 'Anulado') {
+      if (!o.isSplit && o.pv && o.pv.trim() && o.estado !== 'Anulado') {
         existingByPv[o.pv.trim().toLowerCase()] = o;
       }
-      if (o.factura && o.factura.trim() && o.estado !== 'Anulado') {
+      if (!o.isSplit && o.factura && o.factura.trim() && o.estado !== 'Anulado') {
         existingByFactura[o.factura.trim().toLowerCase()] = o;
       }
     });
@@ -1667,10 +1678,10 @@ export default function App() {
       const cleanPv = newO.pv ? newO.pv.trim().toLowerCase() : '';
       const cleanFactura = newO.factura ? newO.factura.trim().toLowerCase() : '';
 
-      // Match in order: ID -> PV -> Factura
+      // Match in order: ID -> PV -> Factura (never overwrite split records by PV)
       const matchedOrder = (newO.id && existingById[newO.id]) ||
-                           (cleanPv && existingByPv[cleanPv]) ||
-                           (cleanFactura && existingByFactura[cleanFactura]);
+                           (!newO.isSplit && cleanPv && existingByPv[cleanPv]) ||
+                           (!newO.isSplit && cleanFactura && existingByFactura[cleanFactura]);
 
       if (matchedOrder) {
         // Update existing order safely without creating a duplicate row
@@ -1780,7 +1791,7 @@ export default function App() {
       message: `La orden ${filled.id} (PV: ${filled.pv || 'S/N'}) se actualizó correctamente.`
     });
     setTimeout(() => setPSuccessToast(null), 5000);
-    if (editingOrder && (editingOrder.id === filled.id || editingOrder.pv === filled.pv)) {
+    if (editingOrder && editingOrder.id === filled.id) {
       setEditingOrder(null);
       setIsOrderFormOpen(false);
     }
@@ -3089,6 +3100,8 @@ export default function App() {
           cliente: order.cliente,
           ciudad: order.ciudad,
           origen: order.origen,
+          direccion: order.direccion,
+          tipoPedido: order.tipoPedido || 'CLIENTE',
           peso: order.peso,
           cajas: order.cajas,
           venta: order.venta,
@@ -3106,6 +3119,7 @@ export default function App() {
           obs: `Despacho/Factura adicional para PV ${order.pv}`,
           isSplit: true
         });
+        setOrderFormActiveStep('registro');
       } else {
         // Deep preserve: keep all existing values exactly as saved without destructive overwriting
         const matchedCarrier = carriers.find(c => c.nombre.trim().toUpperCase() === (order.transportadora || '').trim().toUpperCase());
@@ -4244,7 +4258,8 @@ export default function App() {
     if (!editingOrder) return;
     const nextOrder = { ...editingOrder, [field]: value };
     const isEmp = nextOrder.tipoPedido === 'EMPLEADO' || (nextOrder.transportadora && nextOrder.transportadora.toUpperCase().includes('EMPLEADO'));
-    if (isEmp) {
+    const isClientPickup = isNoFreightClientPickup(nextOrder.transportadora);
+    if (isEmp || isClientPickup) {
       nextOrder.flete = 0;
       setEditingOrder(nextOrder);
       return;
@@ -6616,8 +6631,13 @@ export default function App() {
             
             <div className="flex items-center justify-between pb-2.5 border-b border-sky-950">
               <div>
-                <h3 className="text-base font-display font-black text-hud-accent tracking-widest uppercase">
-                  FICHA DE CONTROL DETALLADO LOGÍSTICO
+                <h3 className="text-base font-display font-black text-hud-accent tracking-widest uppercase flex flex-wrap items-center gap-2">
+                  <span>FICHA DE CONTROL DETALLADO LOGÍSTICO</span>
+                  {editingOrder.isSplit && (
+                    <span className="text-[10px] font-mono font-bold px-2 py-0.5 rounded bg-yellow-400/15 border border-yellow-400/50 text-yellow-300 tracking-normal">
+                      + FACTURA ADICIONAL (MISMA PV)
+                    </span>
+                  )}
                 </h3>
                 <p className="text-[9px] text-[#476a8a] font-bold uppercase tracking-wider">SISTEMALOG SAS | PANEL DE CARGA</p>
               </div>
@@ -7198,16 +7218,55 @@ export default function App() {
                   <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
                     {/* Transportadora */}
                     <div className="space-y-1">
-                      <label className="text-[10px] text-[#00c9a7] font-bold uppercase block">
-                        Operador Transportador <span className="text-rose-400">*</span>
-                      </label>
+                      <div className="flex items-center justify-between gap-1">
+                        <label className="text-[10px] text-[#00c9a7] font-bold uppercase block">
+                          Operador Transportador <span className="text-rose-400">*</span>
+                        </label>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const active = isNoFreightClientPickup(editingOrder.transportadora);
+                            if (active) {
+                              setEditingOrder({
+                                ...editingOrder,
+                                transportadora: '',
+                                placa: editingOrder.placa === 'N/A' ? '' : editingOrder.placa,
+                                conductor: editingOrder.conductor === 'RECOGE CLIENTE' ? '' : editingOrder.conductor,
+                                celular: editingOrder.celular === 'N/A' ? '' : editingOrder.celular,
+                              });
+                            } else {
+                              setEditingOrder({
+                                ...editingOrder,
+                                transportadora: 'RECOGE CLIENTE (SIN FLETE)',
+                                placa: editingOrder.placa?.trim() || 'N/A',
+                                conductor: editingOrder.conductor?.trim() || 'RECOGE CLIENTE',
+                                celular: editingOrder.celular?.trim() || 'N/A',
+                                flete: 0,
+                                provision: '',
+                              });
+                            }
+                          }}
+                          className={`text-[9px] px-1.5 py-0.5 rounded font-mono font-bold border cursor-pointer transition-all ${
+                            isNoFreightClientPickup(editingOrder.transportadora)
+                              ? 'bg-emerald-500/20 border-emerald-400 text-emerald-300'
+                              : 'bg-slate-900 border-slate-700 text-slate-300 hover:border-emerald-400/60 hover:text-emerald-300'
+                          }`}
+                          title="Marcar si el cliente recoge o usa transporte propio sin costo de flete"
+                        >
+                          {isNoFreightClientPickup(editingOrder.transportadora) ? '✓ Sin Flete' : 'Sin Flete / Recoge Cliente'}
+                        </button>
+                      </div>
                       <select 
                         value={editingOrder.transportadora}
                         onChange={e => handleUpdateEditingOrderField('transportadora', e.target.value)}
                         className="bg-slate-950 border border-[#00c9a7]/40 text-xs text-white rounded p-2.5 w-full outline-none font-bold"
                       >
                         <option value="">-- SELECCIONAR TRANSPORTADORA OBLIGATORIA --</option>
-                        {editingOrder.transportadora && !carriers.some(c => c.nombre.trim().toUpperCase() === editingOrder.transportadora.trim().toUpperCase()) && (
+                        <option value="RECOGE CLIENTE (SIN FLETE)">RECOGE CLIENTE (SIN FLETE)</option>
+                        {editingOrder.transportadora && !isNoFreightClientPickup(editingOrder.transportadora) && !carriers.some(c => c.nombre.trim().toUpperCase() === editingOrder.transportadora.trim().toUpperCase()) && (
+                          <option value={editingOrder.transportadora}>{editingOrder.transportadora}</option>
+                        )}
+                        {isNoFreightClientPickup(editingOrder.transportadora) && editingOrder.transportadora !== 'RECOGE CLIENTE (SIN FLETE)' && (
                           <option value={editingOrder.transportadora}>{editingOrder.transportadora}</option>
                         )}
                         {carriers.map(c => (
@@ -7501,10 +7560,11 @@ export default function App() {
                       type="button"
                       onClick={() => {
                       const isEmp = editingOrder.tipoPedido === 'EMPLEADO' || (editingOrder.transportadora && editingOrder.transportadora.toUpperCase().includes('EMPLEADO'));
+                      const isClientPickup = isNoFreightClientPickup(editingOrder.transportadora);
                       const errors: string[] = [];
 
-                      if (isEmp) {
-                        if (!editingOrder.factura?.trim()) errors.push('Factura Venta / Vale de Entrega: Requerido.');
+                      if (isEmp || isClientPickup) {
+                        if (!editingOrder.factura?.trim()) errors.push(isEmp ? 'Factura Venta / Vale de Entrega: Requerido.' : 'Factura Venta Despacho: Requerida.');
                         if (!editingOrder.fechaFactura?.trim()) errors.push('Fecha Factura Venta: Requerida.');
                         if (editingOrder.cajasFact === undefined || editingOrder.cajasFact === null || Number(editingOrder.cajasFact) <= 0) errors.push('Cajas Facturadas: Requerido (> 0 cj).');
                         if (editingOrder.pesoFact === undefined || editingOrder.pesoFact === null || Number(editingOrder.pesoFact) <= 0) errors.push('Peso Facturado: Requerido (> 0 kg).');
@@ -7766,12 +7826,13 @@ export default function App() {
                       const isDespachoOrBeyond = orderFormActiveStep === 'despacho' || orderFormActiveStep === 'entrega' || isDispatchedState || Boolean(editingOrder.factura?.trim());
 
                       const isEmp = editingOrder.tipoPedido === 'EMPLEADO' || (editingOrder.transportadora && editingOrder.transportadora.toUpperCase().includes('EMPLEADO'));
+                      const isClientPickup = isNoFreightClientPickup(editingOrder.transportadora);
 
                       if (isDespachoOrBeyond) {
-                        if (isEmp) {
-                          // Pedido de Empleado: NO requiere transportadora, placa, conductor, celular, fecha de salida, hora cita, flete
+                        if (isEmp || isClientPickup) {
+                          // Pedido de Empleado o Recoge Cliente (Sin Flete): NO requiere placa, conductor, celular, fecha de salida, hora cita ni flete
                           if (!editingOrder.factura?.trim()) {
-                            errors.push('Factura Venta / Vale de Entrega: Requerido.');
+                            errors.push(isEmp ? 'Factura Venta / Vale de Entrega: Requerido.' : 'Factura Venta Despacho: Requerida.');
                           }
                           if (!editingOrder.fechaFactura?.trim()) {
                             errors.push('Fecha Factura Venta: Requerida.');
@@ -7843,6 +7904,16 @@ export default function App() {
                         orderToSave.transportadora = orderToSave.transportadora || 'ENTREGA DIRECTA (EMPLEADO)';
                         orderToSave.placa = orderToSave.placa || 'N/A';
                         orderToSave.conductor = orderToSave.conductor || orderToSave.cliente || 'EMPLEADO';
+                        if (!orderToSave.fechaSalida && orderToSave.fechaFactura) {
+                          orderToSave.fechaSalida = orderToSave.fechaFactura;
+                        }
+                      } else if (isClientPickup) {
+                        orderToSave.flete = 0;
+                        orderToSave.provision = '';
+                        orderToSave.transportadora = orderToSave.transportadora || 'RECOGE CLIENTE (SIN FLETE)';
+                        orderToSave.placa = orderToSave.placa?.trim() || 'N/A';
+                        orderToSave.conductor = orderToSave.conductor?.trim() || 'RECOGE CLIENTE';
+                        orderToSave.celular = orderToSave.celular?.trim() || 'N/A';
                         if (!orderToSave.fechaSalida && orderToSave.fechaFactura) {
                           orderToSave.fechaSalida = orderToSave.fechaFactura;
                         }
