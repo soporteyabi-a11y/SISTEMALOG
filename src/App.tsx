@@ -186,6 +186,36 @@ const isNoFreightClientPickup = (transportadora?: string): boolean => {
   );
 };
 
+type OrderTombstoneEntry = { physical: boolean; motivo?: string; timestamp?: string; userEmail?: string };
+
+const shouldApplySoftCancelTombstone = (order: Order, delObj: OrderTombstoneEntry): boolean => {
+  if (!order || !delObj || delObj.physical) return false;
+  if (order.estado && order.estado !== 'Anulado') {
+    const modTs = order.modificadoEn ? Date.parse(String(order.modificadoEn)) : NaN;
+    const delTs = delObj.timestamp ? Date.parse(String(delObj.timestamp)) : NaN;
+    // Si la orden fue modificada/reactivada después de la anulación, respetar su estado real
+    if (Number.isFinite(modTs) && Number.isFinite(delTs) && modTs > delTs) {
+      return false;
+    }
+    // Si la anulación legada no tenía timestamp y la orden sí tiene modificación activa explícita, respetar estado real
+    if (Number.isFinite(modTs) && !Number.isFinite(delTs)) {
+      return false;
+    }
+  }
+  return true;
+};
+
+const applyOrderTombstone = (order: Order, delMap: Record<string, OrderTombstoneEntry>): Order | null => {
+  if (!order || !order.id) return null;
+  const delObj = delMap[order.id];
+  if (!delObj) return order;
+  if (delObj.physical) return null;
+  if (shouldApplySoftCancelTombstone(order, delObj)) {
+    return { ...order, estado: 'Anulado' as const, anuladoMotivo: delObj.motivo || order.anuladoMotivo || '' };
+  }
+  return order;
+};
+
 const sanitizeJunkFactura = (rawFact: string, estado: string, fechaFactura?: string): string => {
   const f = String(rawFact || '').trim();
   if (!f) return '';
@@ -427,7 +457,7 @@ export default function App() {
 
   // Primary Collections
   const [orders, setOrders] = useState<Order[]>([]);
-  const [deletedOrderIds, setDeletedOrderIds] = useState<Record<string, { physical: boolean; motivo?: string }>>(() => {
+  const [deletedOrderIds, setDeletedOrderIds] = useState<Record<string, OrderTombstoneEntry>>(() => {
     const raw = safeLocalStorage.getItem('lp_deleted_orders');
     if (raw) {
       try {
@@ -926,14 +956,9 @@ export default function App() {
 
     // Filter/apply tombstones immediately to initialOrders
     if (Object.keys(initialDeleted).length > 0) {
-      initialOrders = initialOrders.map((o: any) => {
-        const delObj = initialDeleted[o.id];
-        if (delObj) {
-          if (delObj.physical) return null;
-          return { ...o, estado: 'Anulado' as const, anuladoMotivo: delObj.motivo || '' };
-        }
-        return o;
-      }).filter(Boolean) as Order[];
+      initialOrders = initialOrders
+        .map((o: any) => applyOrderTombstone(o, initialDeleted))
+        .filter(Boolean) as Order[];
     }
 
     const migratedInitialOrders = initialOrders.map((o: any) => {
@@ -980,14 +1005,9 @@ export default function App() {
       if (Array.isArray(fresh) && fresh.length > 0) {
         let decompressed = fresh.map(decompressOrderFromCloud);
         if (activeDel && Object.keys(activeDel).length > 0) {
-          decompressed = decompressed.map(o => {
-            const delObj = activeDel[o.id];
-            if (delObj) {
-              if (delObj.physical) return null;
-              return { ...o, estado: 'Anulado' as const, anuladoMotivo: delObj.motivo || '' };
-            }
-            return o;
-          }).filter(Boolean) as Order[];
+          decompressed = decompressed
+            .map(o => applyOrderTombstone(o, activeDel))
+            .filter(Boolean) as Order[];
         }
         const { cleanedList } = deduplicateOrders(decompressed);
         setOrders(cleanedList);
@@ -1027,16 +1047,11 @@ export default function App() {
       if (data && typeof data === 'object') {
         setDeletedOrderIds(data);
         safeLocalStorage.setItem('lp_deleted_orders', JSON.stringify(data));
-        // Filter orders in real-time
+        // Filter orders in real-time (preserving orders reactivated after a soft-cancel tombstone)
         setOrders(prevOrders => {
-          return prevOrders.map(o => {
-            const delObj = data[o.id];
-            if (delObj) {
-              if (delObj.physical) return null;
-              return { ...o, estado: 'Anulado' as const, anuladoMotivo: delObj.motivo || '' };
-            }
-            return o;
-          }).filter(Boolean) as Order[];
+          return prevOrders
+            .map(o => applyOrderTombstone(o, data))
+            .filter(Boolean) as Order[];
         });
       }
     });
@@ -1048,21 +1063,16 @@ export default function App() {
 
         // Load latest deleted map
         const rawDel = safeLocalStorage.getItem('lp_deleted_orders');
-        let delMap: Record<string, { physical: boolean; motivo?: string }> = {};
+        let delMap: Record<string, OrderTombstoneEntry> = {};
         if (rawDel) {
           try { delMap = JSON.parse(rawDel); } catch (e) {}
         }
 
         let cleaned = decompressed.map((o: any) => o.cliente === 'DISTRIBUIDORA EL VALLE EXPRESS' ? { ...o, cliente: 'INVERSIONES LA VAQUITA EXPRESS' } : o);
         if (Object.keys(delMap).length > 0) {
-          cleaned = cleaned.map(o => {
-            const delObj = delMap[o.id];
-            if (delObj) {
-              if (delObj.physical) return null;
-              return { ...o, estado: 'Anulado' as const, anuladoMotivo: delObj.motivo || '' };
-            }
-            return o;
-          }).filter(Boolean) as Order[];
+          cleaned = cleaned
+            .map(o => applyOrderTombstone(o, delMap))
+            .filter(Boolean) as Order[];
         }
 
         // Resilient merge: Combine cloud orders with local storage orders if needed
@@ -1185,14 +1195,9 @@ export default function App() {
             const delMap = (freshDeleted && typeof freshDeleted === 'object') ? freshDeleted : {};
             let decompressed = fresh.map(decompressOrderFromCloud);
             if (Object.keys(delMap).length > 0) {
-              decompressed = decompressed.map(o => {
-                const delObj = delMap[o.id];
-                if (delObj) {
-                  if (delObj.physical) return null;
-                  return { ...o, estado: 'Anulado' as const, anuladoMotivo: delObj.motivo || '' };
-                }
-                return o;
-              }).filter(Boolean) as Order[];
+              decompressed = decompressed
+                .map(o => applyOrderTombstone(o, delMap))
+                .filter(Boolean) as Order[];
             }
             const { cleanedList } = deduplicateOrders(decompressed);
             const sortedList = [...cleanedList].sort(compareOrdersByPvDesc);
@@ -1219,11 +1224,38 @@ export default function App() {
   // Serialized cloud save chain to prevent multi-PC overwrites and ID collisions
   const cloudOrdersSaveChainRef = useRef<Promise<void>>(Promise.resolve());
 
-  // Save changes wrapper
-  const saveDeletedOrders = (updated: Record<string, { physical: boolean; motivo?: string }>) => {
+  // Save changes wrapper (safe multi-PC merge for deleted_orders tombstones)
+  const saveDeletedOrders = (
+    updated: Record<string, OrderTombstoneEntry>,
+    options?: { clearIds?: string[]; touchedIds?: string[] }
+  ) => {
     setDeletedOrderIds(updated);
     safeLocalStorage.setItem('lp_deleted_orders', JSON.stringify(updated));
-    saveToCloud('app_state', 'deleted_orders', updated, currentUser?.email || 'soporteyabi@gmail.com', true);
+    const userEmail = currentUser?.email || 'soporteyabi@gmail.com';
+    const clearSet = new Set(options?.clearIds || []);
+    const touchedIds = options?.touchedIds || [];
+    forceRefreshFromCloud('app_state', 'deleted_orders')
+      .then(cloudRaw => {
+        const merged: Record<string, OrderTombstoneEntry> = {
+          ...(cloudRaw && typeof cloudRaw === 'object' ? cloudRaw : {}),
+        };
+        if (touchedIds.length > 0) {
+          touchedIds.forEach(id => {
+            if (updated[id]) merged[id] = updated[id];
+          });
+        } else {
+          Object.assign(merged, updated);
+        }
+        clearSet.forEach(id => {
+          delete merged[id];
+        });
+        setDeletedOrderIds(merged);
+        safeLocalStorage.setItem('lp_deleted_orders', JSON.stringify(merged));
+        saveToCloud('app_state', 'deleted_orders', merged, userEmail, true);
+      })
+      .catch(() => {
+        saveToCloud('app_state', 'deleted_orders', updated, userEmail, true);
+      });
   };
 
   const saveOrders = (
@@ -1587,14 +1619,22 @@ export default function App() {
 
     if (idx !== -1) {
       const updated = [...orders];
+      const existingDel = deletedOrderIds[updated[idx].id];
+      const shouldClearSoftCancel = filled.estado !== 'Anulado' && existingDel && !existingDel.physical;
       const merged = {
         ...updated[idx],
         ...filled,
         id: updated[idx].id, // Preserve ID
+        ...(shouldClearSoftCancel ? { anuladoMotivo: '' } : {}),
         modificadoPor: authorStamp,
         modificadoEn: new Date().toISOString()
       };
       updated[idx] = merged;
+      if (shouldClearSoftCancel) {
+        const cleanedDel = { ...deletedOrderIds };
+        delete cleanedDel[merged.id];
+        saveDeletedOrders(cleanedDel, { clearIds: [merged.id] });
+      }
       saveOrders(updated, { touchedOrders: [merged] });
 
       // Enqueue Sync Event for updated order
@@ -1763,17 +1803,28 @@ export default function App() {
       modificadoEn: new Date().toISOString()
     };
 
-    const matchFn = (o: Order) => o.id === stampedOrder.id;
+    const existingDel = deletedOrderIds[stampedOrder.id];
+    const shouldClearSoftCancel = stampedOrder.estado !== 'Anulado' && existingDel && !existingDel.physical;
+    const finalOrderToSave: Order = shouldClearSoftCancel
+      ? { ...stampedOrder, anuladoMotivo: '' }
+      : stampedOrder;
+
+    const matchFn = (o: Order) => o.id === finalOrderToSave.id;
 
     const exists = orders.some(matchFn);
     let updated: Order[];
     if (exists) {
-      updated = orders.map(o => matchFn(o) ? { ...o, ...stampedOrder, id: o.id } : o);
+      updated = orders.map(o => matchFn(o) ? { ...o, ...finalOrderToSave, id: o.id } : o);
     } else {
-      updated = [...orders, stampedOrder];
+      updated = [...orders, finalOrderToSave];
     }
     updated = [...updated].sort(compareOrdersByPvDesc);
-    const touchedUpdated = updated.find(o => o.id === stampedOrder.id) || stampedOrder;
+    const touchedUpdated = updated.find(o => o.id === finalOrderToSave.id) || finalOrderToSave;
+    if (shouldClearSoftCancel) {
+      const cleanedDel = { ...deletedOrderIds };
+      delete cleanedDel[finalOrderToSave.id];
+      saveDeletedOrders(cleanedDel, { clearIds: [finalOrderToSave.id] });
+    }
     saveOrders(updated, { touchedOrders: [touchedUpdated] });
 
     // Enqueue sync event
@@ -1863,11 +1914,13 @@ export default function App() {
       return false;
     }
 
-    const updatedDeleted = {
+    const nowIso = new Date().toISOString();
+    const userEmail = currentUser?.email || 'soporteyabi@gmail.com';
+    const updatedDeleted: Record<string, OrderTombstoneEntry> = {
       ...deletedOrderIds,
-      [id]: { physical: !!physical, motivo }
+      [id]: { physical: !!physical, motivo, timestamp: nowIso, userEmail }
     };
-    saveDeletedOrders(updatedDeleted);
+    saveDeletedOrders(updatedDeleted, { touchedIds: [id] });
 
     let updated;
     if (physical) {
@@ -1875,8 +1928,11 @@ export default function App() {
       saveOrders(updated, { deletedPhysicalIds: [id] });
     } else {
       const cancelledOrder = orders.find(o => o.id === id);
-      updated = orders.map(o => o.id === id ? { ...o, estado: 'Anulado' as const, anuladoMotivo: motivo } : o);
-      saveOrders(updated, { touchedOrders: cancelledOrder ? [{ ...cancelledOrder, estado: 'Anulado' as const, anuladoMotivo: motivo }] : [] });
+      const cancelledStamped = cancelledOrder
+        ? { ...cancelledOrder, estado: 'Anulado' as const, anuladoMotivo: motivo, modificadoPor: currentUser ? `${currentUser.nombre} (${currentUser.email})` : userEmail, modificadoEn: nowIso }
+        : null;
+      updated = orders.map(o => o.id === id && cancelledStamped ? cancelledStamped : o);
+      saveOrders(updated, { touchedOrders: cancelledStamped ? [cancelledStamped] : [] });
     }
     return true;
   };
